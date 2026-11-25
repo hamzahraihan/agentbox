@@ -12,7 +12,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
-use crate::backend::{bubblewrap_argv, bwrap_available};
+use crate::backend::default_backend;
 use crate::error::CoreError;
 use crate::events::Event;
 use crate::policy::Policy;
@@ -39,13 +39,15 @@ pub async fn run(
     command: &[String],
     events: UnboundedSender<Event>,
 ) -> Result<RunOutcome, CoreError> {
-    if !bwrap_available() {
-        return Err(CoreError::BackendUnavailable(
-            "bubblewrap not found".to_string(),
-        ));
+    let backend = default_backend();
+    if !backend.available() {
+        return Err(CoreError::BackendUnavailable(format!(
+            "{} not found",
+            backend.name()
+        )));
     }
 
-    let argv = bubblewrap_argv(policy, command)?;
+    let argv = backend.argv(policy, command)?;
     let mut child = Command::new("bwrap")
         .args(&argv)
         .stdout(std::process::Stdio::piped())

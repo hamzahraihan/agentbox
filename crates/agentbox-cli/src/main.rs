@@ -5,7 +5,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 
-use agentbox_core::backend::{bwrap_available, bwrap_version};
+use agentbox_core::backend::default_backend;
 use agentbox_core::{Event, EventEnvelope, NetworkMode, Policy};
 
 #[derive(Parser, Debug)]
@@ -143,10 +143,11 @@ fn doctor() -> i32 {
         .unwrap_or_else(|_| "unknown".to_string());
     println!("kernel: {kernel}");
 
-    let available = bwrap_available();
+    let backend = default_backend();
+    let available = backend.available();
     if available {
-        let version = bwrap_version().unwrap_or_else(|| "unknown".to_string());
-        println!("bubblewrap: ok ({version})");
+        let version = backend.version().unwrap_or_else(|| "unknown".to_string());
+        println!("{}: ok ({version})", backend.name());
     } else {
         println!("bubblewrap: missing");
     }

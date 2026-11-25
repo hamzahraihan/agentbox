@@ -24,9 +24,17 @@ fn run_streams_child_stdout_and_passes_through_exit_code() {
 }
 
 #[test]
-fn filesystem_root_and_home_are_refused_as_projects() {
+fn broad_project_roots_are_refused() {
     let fixture = Fixture::new();
-    for project in [std::path::Path::new("/"), fixture.home.as_path()] {
+    let mut projects: Vec<&std::path::Path> = vec![
+        std::path::Path::new("/"),
+        fixture.home.as_path(),
+        fixture.temp.path(),
+    ];
+    if std::path::Path::new("/home").is_dir() {
+        projects.push(std::path::Path::new("/home"));
+    }
+    for project in projects {
         let output = fixture
             .agentbox()
             .args(["run", "--project"])

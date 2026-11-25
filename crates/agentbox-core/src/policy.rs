@@ -36,9 +36,9 @@ impl Policy {
     /// fresh temporary sandbox home under the system temp directory.
     ///
     /// Fails with [`CoreError::ProjectRootRefused`] when *project* cannot be
-    /// canonicalized, resolves to `/`, or resolves to the current user's home
-    /// directory. Fails with [`CoreError::SandboxHome`] when the temporary home
-    /// directory cannot be created.
+    /// canonicalized, resolves to `/`, to the user's home, to an ancestor of
+    /// that home, or to a root that contains home directories. Fails with
+    /// [`CoreError::SandboxHome`] when the temporary home cannot be created.
     pub fn new(
         project: impl AsRef<Path>,
         network: NetworkMode,
@@ -59,6 +59,20 @@ impl Policy {
                 return Err(CoreError::ProjectRootRefused(
                     "refusing to sandbox the user home directory as project directory".to_string(),
                 ));
+            }
+            if home.starts_with(&project) {
+                return Err(CoreError::ProjectRootRefused(
+                    "refusing to sandbox an ancestor of the user home directory".to_string(),
+                ));
+            }
+        }
+
+        for broad_root in [Path::new("/home"), Path::new("/root")] {
+            if project == broad_root {
+                return Err(CoreError::ProjectRootRefused(format!(
+                    "refusing to sandbox {} because it contains home directories",
+                    broad_root.display()
+                )));
             }
         }
 

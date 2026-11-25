@@ -29,7 +29,7 @@ agentbox doctor
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--project <dir>` | `.` | Project folder; canonicalized, and `/` or the home directory is refused |
+| `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--net <on\|off>` | `off` | Network namespace is isolated unless `on` is explicit |
 | `--timeout <seconds>` | none | Kill the run and its whole process tree when the deadline passes |
 | `--json` | off | Emit one versioned event per stdout line instead of raw child output |
