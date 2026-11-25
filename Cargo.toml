@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/agentbox-core", "crates/agentbox-cli"]
+resolver = "2"

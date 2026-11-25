@@ -1,0 +1,149 @@
+//! Escape test: when the timeout hits, the whole process tree dies.
+//!
+//! The grandchild is started in the background and never signalled directly, so
+//! its disappearance can only come from agentbox killing the whole tree. Its
+//! unique token appears in no other process's cmdline, which makes the search
+//! specific.
+
+mod common;
+
+use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use common::{poll_until, sh_quote, Fixture, TIMEOUT_EXIT};
+
+/// `/proc` is how the host sees every process; if it is unreadable the test
+/// cannot judge cleanup and must fail loudly rather than pass vacuously.
+fn assert_proc_is_readable() {
+    assert!(
+        std::fs::read_dir("/proc").is_ok(),
+        "/proc must be readable for the process-cleanup assertion"
+    );
+}
+
+/// PIDs whose cmdline contains `token`.
+fn processes_matching(token: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(_) => return found,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if String::from_utf8_lossy(&cmdline).contains(token) {
+            if let Ok(pid) = name.parse::<u32>() {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
+fn unique_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock must be after the epoch")
+        .as_nanos();
+    format!("ABXUNIQUECLEANUP{nanos}")
+}
+
+#[test]
+fn timeout_kills_the_whole_process_tree_including_grandchildren() {
+    assert_proc_is_readable();
+    let fixture = Fixture::new();
+    let token = unique_token();
+    let marker = fixture.path("marker.txt");
+
+    // The token lives inside the script file, not in agentbox's own argv, so the
+    // only process that can carry it in its cmdline is the grandchild.
+    let script = format!(
+        "printf started > {marker}\n\
+         python3 -c 'import time; time.sleep(300)' {token} &\n\
+         while :; do sleep 1; done\n",
+        marker = sh_quote(&marker),
+        token = token,
+    );
+    let script_path = fixture.path("loop.sh");
+    std::fs::write(&script_path, &script).expect("write the loop script");
+
+    let mut child = fixture
+        .agentbox()
+        .args(["run", "--project"])
+        .arg(&fixture.project)
+        .args(["--timeout", "2", "--", "sh"])
+        .arg(&script_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentbox");
+
+    // Prove the grandchild actually started, so the later "gone" assertion is not
+    // trivially true because it never existed.
+    assert!(
+        poll_until(|| !processes_matching(&token).is_empty()),
+        "the long-lived grandchild must start before the timeout fires"
+    );
+
+    let status = child.wait().expect("wait for agentbox to exit");
+    assert_eq!(
+        status.code(),
+        Some(TIMEOUT_EXIT),
+        "a timeout must exit with {TIMEOUT_EXIT}"
+    );
+    assert!(
+        marker.exists(),
+        "the marker written before the timeout must survive"
+    );
+
+    assert!(
+        poll_until(|| processes_matching(&token).is_empty()),
+        "no process carrying the token may survive the timeout; still alive: {:?}",
+        processes_matching(&token)
+    );
+}
+
+#[test]
+fn killing_the_run_kills_the_whole_process_tree() {
+    assert_proc_is_readable();
+    let fixture = Fixture::new();
+    let token = unique_token();
+    let script_path = fixture.path("loop.sh");
+    std::fs::write(
+        &script_path,
+        format!("python3 -c 'import time; time.sleep(300)' {token} &\nwhile :; do sleep 1; done\n"),
+    )
+    .expect("write the loop script");
+
+    let mut child = fixture
+        .agentbox()
+        .args(["run", "--project"])
+        .arg(&fixture.project)
+        .args(["--", "sh"])
+        .arg(&script_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentbox");
+
+    assert!(
+        poll_until(|| !processes_matching(&token).is_empty()),
+        "the long-lived grandchild must start before the run is killed"
+    );
+
+    child.kill().expect("kill agentbox");
+    let status = child.wait().expect("wait for the killed agentbox");
+    assert!(!status.success(), "the killed run must not report success");
+
+    assert!(
+        poll_until(|| processes_matching(&token).is_empty()),
+        "no process carrying the token may survive the killed run; still alive: {:?}",
+        processes_matching(&token)
+    );
+}
