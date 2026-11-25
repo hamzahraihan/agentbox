@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 
 use agentbox_core::backend::{default_backend, plan, BackendKind};
-use agentbox_core::landlock::landlock_abi;
+use agentbox_core::landlock::{enforced_abi, landlock_abi};
 use agentbox_core::{Event, EventEnvelope, NetworkMode, Policy};
 
 #[derive(Parser, Debug)]
@@ -193,7 +193,10 @@ fn doctor() -> i32 {
 
     let abi = landlock_abi();
     if abi > 0 {
-        println!("landlock: ABI {abi}");
+        println!(
+            "landlock: ABI {} enforced (kernel ABI {abi})",
+            enforced_abi()
+        );
     } else {
         println!("landlock: ABI 0 (unavailable)");
     }

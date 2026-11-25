@@ -53,11 +53,10 @@ fn best_effort_drops_an_unavailable_backend_and_still_runs() {
 }
 
 #[test]
-fn best_effort_bubblewrap_only_reports_the_missing_layer() {
-    // `--backend bubblewrap` explicitly requested but bwrap is unreachable
-    // (empty PATH). `--best-effort` drops it; the sibling `agentbox-landlock`
-    // helper is present in the target dir, so the Landlock-only path carries
-    // the run to completion.
+fn best_effort_does_not_substitute_an_explicit_backend() {
+    // An explicitly selected backend is not interchangeable with the other
+    // one: when it is unavailable, best-effort still refuses rather than
+    // silently swapping namespace isolation for filesystem rules.
     let fixture = Fixture::new();
     let empty = empty_path_dir();
 
@@ -80,18 +79,18 @@ fn best_effort_bubblewrap_only_reports_the_missing_layer() {
 
     assert_eq!(
         output.status.code(),
-        Some(0),
-        "the Landlock-only fallback must run; stdout: {} stderr: {}",
+        Some(125),
+        "an unavailable explicit backend must fail closed; stdout: {} stderr: {}",
         stdout(&output),
         stderr(&output)
     );
     let err = stderr(&output);
     assert!(
-        err.contains("not enforced"),
-        "the dropped bubblewrap must be announced on stderr: {err}"
+        err.contains("bubblewrap"),
+        "the refusal must name the missing backend: {err}"
     );
     assert!(
-        err.contains("bubblewrap"),
-        "the announcement must name the dropped backend: {err}"
+        err.contains("namespaces not enforced"),
+        "the refusal must name the lost protection: {err}"
     );
 }

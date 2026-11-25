@@ -199,31 +199,19 @@ pub fn plan(kind: BackendKind, best_effort: bool) -> Result<RunPlan, CoreError> 
             }
         }
         BackendKind::Bubblewrap => {
+            if !bwrap_ok {
+                return Err(backend_unavailable(&[&bwrap_status]));
+            }
             layers.push(BackendKind::Bubblewrap);
             unenforced.push("landlock: filesystem access rules not enforced".to_string());
-            if !bwrap_ok {
-                if best_effort && ll_ok {
-                    layers = vec![BackendKind::Landlock];
-                    unenforced =
-                        vec!["bubblewrap: mount, PID and network namespaces not enforced"
-                            .to_string()];
-                } else {
-                    return Err(backend_unavailable(&[&bwrap_status]));
-                }
-            }
         }
         BackendKind::Landlock => {
+            if !ll_ok {
+                return Err(backend_unavailable(&[&ll_status]));
+            }
             layers.push(BackendKind::Landlock);
             unenforced
                 .push("bubblewrap: mount, PID and network namespaces not enforced".to_string());
-            if !ll_ok {
-                if best_effort && bwrap_ok {
-                    layers = vec![BackendKind::Bubblewrap];
-                    unenforced = vec!["landlock: filesystem access rules not enforced".to_string()];
-                } else {
-                    return Err(backend_unavailable(&[&ll_status]));
-                }
-            }
         }
     }
 
@@ -272,19 +260,28 @@ fn probe_landlock() -> BackendStatus {
     }
 }
 
-/// Build a `BackendUnavailable` error that names every missing backend in
-/// *statuses*. The text starts with "backend unavailable" so the existing
-/// smoke test can grep for it.
+/// Build a `BackendUnavailable` error naming each missing backend, why it is
+/// unavailable, and the protection that would not be enforced.
 fn backend_unavailable(statuses: &[&BackendStatus]) -> CoreError {
-    let missing: Vec<&str> = statuses
+    let missing: Vec<String> = statuses
         .iter()
-        .filter(|s| !s.available)
-        .map(|s| s.name)
+        .filter(|status| !status.available)
+        .map(|status| {
+            let protection = match status.name {
+                "bubblewrap" => "mount, PID and network namespaces",
+                "landlock" => "filesystem access rules",
+                _ => "isolation restrictions",
+            };
+            format!(
+                "{} ({}, {} not enforced)",
+                status.name, status.detail, protection
+            )
+        })
         .collect();
     let names = if missing.is_empty() {
         "the requested backend".to_string()
     } else {
-        missing.join(", ")
+        missing.join("; ")
     };
     CoreError::BackendUnavailable(names)
 }

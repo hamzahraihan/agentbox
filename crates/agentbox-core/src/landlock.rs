@@ -52,6 +52,11 @@ pub fn landlock_abi() -> u32 {
     }
 }
 
+/// The ABI whose access rights the helper enforces.
+pub fn enforced_abi() -> u32 {
+    LANDLOCK_ABI_1
+}
+
 /// Whether Landlock is usable on this kernel.
 pub fn landlock_available() -> bool {
     landlock_abi() >= 1
