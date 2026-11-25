@@ -1,8 +1,9 @@
 //! Core building blocks for agentbox.
 //!
-//! This crate owns the policy that describes a sandbox, the bubblewrap backend
-//! that turns a policy into an argv, the event stream that reports what the
-//! sandboxed process does, and the runner that ties them together.
+//! This crate owns the policy that describes a sandbox, the bubblewrap
+//! backend that turns a policy into an argv, the Landlock probing that backs
+//! the helper-based layer, the event stream that reports what the sandboxed
+//! process does, and the runner that ties them together.
 //!
 //! Frontends (the headless CLI and the TUI) depend on this crate, never the
 //! other way around. Everything interesting is reported through [`Event`] on a
@@ -11,9 +12,13 @@
 pub mod backend;
 pub mod error;
 pub mod events;
+pub mod landlock;
 pub mod policy;
 pub mod runner;
 
+pub use backend::{
+    Backend, BackendKind, BackendStatus, BubblewrapBackend, LandlockBackend, RunPlan,
+};
 pub use error::CoreError;
 pub use events::{Event, EventEnvelope};
 pub use policy::{NetworkMode, Policy};

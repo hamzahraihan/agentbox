@@ -1,19 +1,23 @@
-//! Isolation backends: availability probing and argv construction.
+//! Isolation backends: availability probing, layered spawn planning, and argv
+//! construction.
 //!
 //! A [`Backend`] turns a policy into the command line that enforces it. Adding
 //! a backend only touches this module: callers depend on the trait and the
-//! [`default_backend`] selection point, not on a concrete mechanism.
+//! [`plan`] selection point, not on a concrete mechanism.
 //!
-//! The bubblewrap argv is the whole isolation contract in v1: a fresh session
-//! and PID/IPC/UTS namespaces, no network unless the policy allows it, a
-//! cleared environment, a read-only root with only the project writable, and
-//! `--die-with-parent` so the kernel tears the namespace down with bwrap.
+//! The spawn plan is a layer stack. `Strict` runs every layer that is
+//! available on the host, from the outermost (bubblewrap) to the innermost
+//! (landlock). When a layer is missing and `best_effort` is set, the plan
+//! records the missing layer in `unenforced` and runs the rest. Without
+//! `best_effort`, any missing layer is an error.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command as StdCommand;
+use std::str::FromStr;
 
 use crate::error::CoreError;
+use crate::landlock;
 use crate::policy::{NetworkMode, Policy};
 
 /// An isolation mechanism that can run a command under a [`Policy`].
@@ -58,68 +62,344 @@ impl Backend for BubblewrapBackend {
     }
 
     fn argv(&self, policy: &Policy, command: &[String]) -> Result<Vec<OsString>, CoreError> {
-        let mut args: Vec<OsString> = Vec::new();
-
-        for flag in [
-            "--new-session",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--unshare-uts",
-        ] {
-            args.push(flag.into());
-        }
-
-        if policy.network == NetworkMode::Off {
-            args.push("--unshare-net".into());
-        }
-
-        for flag in [
-            "--clearenv",
-            "--ro-bind",
-            "/",
-            "/",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-        ] {
-            args.push(flag.into());
-        }
-
-        push_bind(&mut args, &policy.sandbox_home);
-        push_bind(&mut args, &policy.project);
-
-        args.push("--chdir".into());
-        args.push(policy.project.as_os_str().to_owned());
-
-        push_setenv(&mut args, "PATH", &env_or("PATH", "/usr/bin:/bin"));
-        push_setenv(&mut args, "HOME", policy.sandbox_home.as_os_str());
-        push_setenv(&mut args, "LANG", &env_or("LANG", "C.UTF-8"));
-        push_setenv(&mut args, "TERM", &env_or("TERM", "dumb"));
-
-        args.push("--die-with-parent".into());
-        args.push("--".into());
-
-        for arg in command {
-            args.push(arg.into());
-        }
-
-        Ok(args)
+        bubblewrap_argv(policy, command, None)
     }
 }
 
-impl BubblewrapBackend {
-    /// Run `bwrap --version` and return its output when the binary exists.
-    fn version_output() -> Option<std::process::Output> {
-        StdCommand::new("bwrap").arg("--version").output().ok()
+/// The Landlock backend.
+///
+/// Availability is true when the kernel exposes Landlock *and* the
+/// `agentbox-landlock` helper binary is present. The helper runs inside the
+/// outer namespace and applies the Landlock ruleset to itself before `exec`.
+pub struct LandlockBackend;
+
+impl Backend for LandlockBackend {
+    fn name(&self) -> &'static str {
+        "landlock"
     }
+
+    fn available(&self) -> bool {
+        landlock::landlock_available() && landlock::helper_path().is_ok()
+    }
+
+    fn version(&self) -> Option<String> {
+        if self.available() {
+            Some(format!("ABI {}", landlock::landlock_abi()))
+        } else {
+            None
+        }
+    }
+
+    fn argv(&self, policy: &Policy, command: &[String]) -> Result<Vec<OsString>, CoreError> {
+        landlock_argv(policy, command)
+    }
+}
+
+/// Which isolation layers a run should use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// All layers that are available. The planner records the ones that are
+    /// missing in `unenforced` when `best_effort` is set.
+    Strict,
+    /// Bubblewrap only, with Landlock recorded as unenforced.
+    Bubblewrap,
+    /// Landlock only, with bubblewrap recorded as unenforced.
+    Landlock,
+}
+
+impl FromStr for BackendKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "strict" => Ok(Self::Strict),
+            "bubblewrap" => Ok(Self::Bubblewrap),
+            "landlock" => Ok(Self::Landlock),
+            other => Err(format!(
+                "unknown backend {other:?}; expected 'strict', 'bubblewrap', or 'landlock'"
+            )),
+        }
+    }
+}
+
+/// One layer's status as the planner sees it.
+#[derive(Debug, Clone)]
+pub struct BackendStatus {
+    /// The layer's name, stable for `doctor` output.
+    pub name: &'static str,
+    /// Whether this layer can be used on the current host.
+    pub available: bool,
+    /// Human-readable detail shown when the layer is missing.
+    pub detail: String,
+}
+
+/// The layered spawn plan produced by [`plan`].
+#[derive(Debug, Clone)]
+pub struct RunPlan {
+    /// The ordered layer stack to apply, outermost first.
+    pub layers: Vec<BackendKind>,
+    /// One entry per layer that is not applied, naming what is not enforced.
+    pub unenforced: Vec<String>,
+    /// One entry per known layer, for `doctor` reporting.
+    pub statuses: Vec<BackendStatus>,
+}
+
+/// Plan which isolation layers to apply for *kind*, honouring *best_effort*.
+///
+/// `Strict` layers both available layers; when one is missing, `best_effort`
+/// downgrades to the available layer and records the missing one in
+/// `unenforced`. Explicit `Bubblewrap` and `Landlock` kinds behave the same
+/// way for their own layer: when the requested layer is missing and
+/// `best_effort` is set, the other available layer is used instead, with the
+/// missing one recorded in `unenforced`.
+///
+/// The layers returned are ordered outermost first. An empty `layers`
+/// vector is an error even when `best_effort` is set: no layer means no
+/// isolation.
+pub fn plan(kind: BackendKind, best_effort: bool) -> Result<RunPlan, CoreError> {
+    let bwrap_status = probe_bubblewrap();
+    let ll_status = probe_landlock();
+    let bwrap_ok = bwrap_status.available;
+    let ll_ok = ll_status.available;
+
+    let mut layers: Vec<BackendKind> = Vec::new();
+    let mut unenforced: Vec<String> = Vec::new();
+
+    match kind {
+        BackendKind::Strict => {
+            // Layers are ordered outermost first: bubblewrap on the outside,
+            // landlock on the inside.
+            if bwrap_ok {
+                layers.push(BackendKind::Bubblewrap);
+            }
+            if ll_ok {
+                layers.push(BackendKind::Landlock);
+            }
+            if !bwrap_ok {
+                unenforced
+                    .push("bubblewrap: mount, PID and network namespaces not enforced".to_string());
+            }
+            if !ll_ok {
+                unenforced.push("landlock: filesystem access rules not enforced".to_string());
+            }
+            if layers.is_empty() {
+                // Security invariant: no layer means no isolation, so even
+                // best-effort mode must fail closed.
+                return Err(backend_unavailable(&[&bwrap_status, &ll_status]));
+            }
+            if !best_effort && !unenforced.is_empty() {
+                let missing = if !bwrap_ok && !ll_ok {
+                    vec![&bwrap_status, &ll_status]
+                } else if !bwrap_ok {
+                    vec![&bwrap_status]
+                } else {
+                    vec![&ll_status]
+                };
+                return Err(backend_unavailable(&missing));
+            }
+        }
+        BackendKind::Bubblewrap => {
+            layers.push(BackendKind::Bubblewrap);
+            unenforced.push("landlock: filesystem access rules not enforced".to_string());
+            if !bwrap_ok {
+                if best_effort && ll_ok {
+                    layers = vec![BackendKind::Landlock];
+                    unenforced =
+                        vec!["bubblewrap: mount, PID and network namespaces not enforced"
+                            .to_string()];
+                } else {
+                    return Err(backend_unavailable(&[&bwrap_status]));
+                }
+            }
+        }
+        BackendKind::Landlock => {
+            layers.push(BackendKind::Landlock);
+            unenforced
+                .push("bubblewrap: mount, PID and network namespaces not enforced".to_string());
+            if !ll_ok {
+                if best_effort && bwrap_ok {
+                    layers = vec![BackendKind::Bubblewrap];
+                    unenforced = vec!["landlock: filesystem access rules not enforced".to_string()];
+                } else {
+                    return Err(backend_unavailable(&[&ll_status]));
+                }
+            }
+        }
+    }
+
+    if layers.is_empty() {
+        return Err(backend_unavailable(&[&bwrap_status, &ll_status]));
+    }
+
+    Ok(RunPlan {
+        layers,
+        unenforced,
+        statuses: vec![bwrap_status, ll_status],
+    })
+}
+
+/// Probe bubblewrap: is it installed?
+fn probe_bubblewrap() -> BackendStatus {
+    let backend = BubblewrapBackend;
+    let available = backend.available();
+    let detail = if available {
+        backend.version().unwrap_or_else(|| "installed".to_string())
+    } else {
+        "bwrap binary not found".to_string()
+    };
+    BackendStatus {
+        name: "bubblewrap",
+        available,
+        detail,
+    }
+}
+
+/// Probe Landlock: is the ABI usable and is the helper present?
+fn probe_landlock() -> BackendStatus {
+    let backend = LandlockBackend;
+    let available = backend.available();
+    let detail = if available {
+        backend.version().unwrap_or_else(|| "installed".to_string())
+    } else if !landlock::landlock_available() {
+        "kernel does not expose Landlock".to_string()
+    } else {
+        "agentbox-landlock helper not found".to_string()
+    };
+    BackendStatus {
+        name: "landlock",
+        available,
+        detail,
+    }
+}
+
+/// Build a `BackendUnavailable` error that names every missing backend in
+/// *statuses*. The text starts with "backend unavailable" so the existing
+/// smoke test can grep for it.
+fn backend_unavailable(statuses: &[&BackendStatus]) -> CoreError {
+    let missing: Vec<&str> = statuses
+        .iter()
+        .filter(|s| !s.available)
+        .map(|s| s.name)
+        .collect();
+    let names = if missing.is_empty() {
+        "the requested backend".to_string()
+    } else {
+        missing.join(", ")
+    };
+    CoreError::BackendUnavailable(names)
 }
 
 /// The backend selected for a Run.
 pub fn default_backend() -> &'static dyn Backend {
     &BubblewrapBackend
+}
+
+/// The environment variables a sandboxed child receives.
+///
+/// The child starts with a cleared environment; this map is the complete
+/// allowlist. Inherited API keys and credentials are never passed through.
+pub fn child_env(policy: &Policy) -> std::collections::BTreeMap<OsString, OsString> {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PATH".into(), env_or("PATH", "/usr/bin:/bin"));
+    env.insert(
+        "HOME".into(),
+        policy.sandbox_home.as_os_str().to_os_string(),
+    );
+    env.insert("LANG".into(), env_or("LANG", "C.UTF-8"));
+    env.insert("TERM".into(), env_or("TERM", "dumb"));
+    env
+}
+
+/// Build the bubblewrap argv that applies *policy* to *command*.
+///
+/// When *landlock_helper* is `Some`, the helper binary is appended after
+/// `--` together with exactly the [`landlock_argv`] arguments, so the
+/// helper runs inside bwrap after its mounts complete and `exec`s the
+/// command. When `None`, the command is appended directly.
+pub fn bubblewrap_argv(
+    policy: &Policy,
+    command: &[String],
+    landlock_helper: Option<&Path>,
+) -> Result<Vec<OsString>, CoreError> {
+    let mut args: Vec<OsString> = Vec::new();
+
+    for flag in [
+        "--new-session",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ] {
+        args.push(flag.into());
+    }
+
+    if policy.network == NetworkMode::Off {
+        args.push("--unshare-net".into());
+    }
+
+    for flag in [
+        "--clearenv",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ] {
+        args.push(flag.into());
+    }
+
+    push_bind(&mut args, &policy.sandbox_home);
+    push_bind(&mut args, &policy.project);
+
+    args.push("--chdir".into());
+    args.push(policy.project.as_os_str().to_owned());
+
+    push_setenv(&mut args, "PATH", &env_or("PATH", "/usr/bin:/bin"));
+    push_setenv(&mut args, "HOME", policy.sandbox_home.as_os_str());
+    push_setenv(&mut args, "LANG", &env_or("LANG", "C.UTF-8"));
+    push_setenv(&mut args, "TERM", &env_or("TERM", "dumb"));
+
+    args.push("--die-with-parent".into());
+    args.push("--".into());
+
+    if let Some(helper) = landlock_helper {
+        args.push(helper.as_os_str().to_owned());
+        let inner = landlock_argv(policy, command)?;
+        args.extend(inner);
+    } else {
+        for arg in command {
+            args.push(arg.into());
+        }
+    }
+
+    Ok(args)
+}
+
+/// Build the helper argv that applies *policy* to *command* via Landlock.
+///
+/// The helper itself is the outer command; these are its arguments. It
+/// applies the ruleset to itself and then `exec`s the user command.
+pub fn landlock_argv(policy: &Policy, command: &[String]) -> Result<Vec<OsString>, CoreError> {
+    let mut args: Vec<OsString> = vec![
+        "--ro".into(),
+        "/".into(),
+        "--rw".into(),
+        policy.project.as_os_str().to_owned(),
+        "--rw".into(),
+        policy.sandbox_home.as_os_str().to_owned(),
+        "--rw".into(),
+        "/tmp".into(),
+        "--rw".into(),
+        "/dev/null".into(),
+        "--".into(),
+    ];
+    for arg in command {
+        args.push(arg.into());
+    }
+    Ok(args)
 }
 
 /// Append `--bind <path> <path>` for a writable path inside the sandbox.
@@ -141,5 +421,12 @@ fn env_or(name: &str, fallback: &str) -> OsString {
     match std::env::var_os(name) {
         Some(value) if !value.is_empty() => value,
         _ => OsString::from(fallback),
+    }
+}
+
+/// Run `bwrap --version` and return its output when the binary exists.
+impl BubblewrapBackend {
+    fn version_output() -> Option<std::process::Output> {
+        StdCommand::new("bwrap").arg("--version").output().ok()
     }
 }

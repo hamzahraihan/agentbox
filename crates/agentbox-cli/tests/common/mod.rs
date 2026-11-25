@@ -28,6 +28,16 @@ pub const SETUP_ERROR: i32 = 125;
 /// Exit code the CLI uses for a timeout.
 pub const TIMEOUT_EXIT: i32 = 124;
 
+fn binary_with_helper() -> PathBuf {
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_agentbox"));
+    built
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("agentbox-landlock").is_file() && dir.join("agentbox").is_file())
+        .map(|dir| dir.join("agentbox"))
+        .unwrap_or(built)
+}
+
 /// A throwaway workspace: a project folder, a fake home, and a temp root that
 /// also holds the outside directory a hostile test writes to.
 pub struct Fixture {
@@ -56,7 +66,7 @@ impl Fixture {
     /// working directory is the project folder, the way a user starts a run, so
     /// a relative path cannot land in the repository checkout.
     pub fn agentbox(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentbox"));
+        let mut command = Command::new(binary_with_helper());
         command.env("HOME", &self.home);
         command.current_dir(&self.project);
         command

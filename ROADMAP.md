@@ -36,7 +36,9 @@ Done from P0: the first headless Run (issue #2) works with the bubblewrap
 backend, scrubbed environment, network-off default, process-tree cleanup,
 versioned JSON events and `doctor`. The remaining P0 items above are still
 open: Landlock, hard resource limits, policy file and protected paths, WSL
-`/mnt` guard, and the full hostile suite.
+`/mnt` guard, and the full hostile suite. Layered bubblewrap plus Landlock
+with fail-closed backend selection and `doctor`'s ABI report (issue #3) is
+also done.
 
 ## P1: Borrowed from Docker Sandboxes (weeks 3 to 5)
 

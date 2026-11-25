@@ -9,9 +9,14 @@ license = "MIT"
 name = "agentbox"
 path = "src/main.rs"
 
+[[bin]]
+name = "agentbox-landlock"
+path = "src/bin/agentbox-landlock.rs"
+
 [dependencies]
 agentbox-core = { path = "../agentbox-core" }
 clap = { version = "4", features = ["derive"] }
+landlock = "0.4.8"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 

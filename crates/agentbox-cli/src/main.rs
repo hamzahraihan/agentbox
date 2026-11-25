@@ -1,11 +1,13 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 
-use agentbox_core::backend::default_backend;
+use agentbox_core::backend::{default_backend, plan, BackendKind};
+use agentbox_core::landlock::landlock_abi;
 use agentbox_core::{Event, EventEnvelope, NetworkMode, Policy};
 
 #[derive(Parser, Debug)]
@@ -24,12 +26,27 @@ enum Command {
         net: String,
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
+        #[arg(long, default_value = "strict")]
+        backend: String,
+        #[arg(long)]
+        best_effort: bool,
         #[arg(long)]
         json: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
     Doctor,
+}
+
+/// Everything `run` needs from the command line.
+struct RunArgs {
+    project: Option<PathBuf>,
+    net: String,
+    timeout: Option<u64>,
+    backend: String,
+    best_effort: bool,
+    json: bool,
+    command: Vec<String>,
 }
 
 #[tokio::main]
@@ -40,45 +57,60 @@ async fn main() {
             project,
             net,
             timeout,
+            backend,
+            best_effort,
             json,
             command,
-        } => run(project, net, timeout, json, command).await,
+        } => {
+            run(RunArgs {
+                project,
+                net,
+                timeout,
+                backend,
+                best_effort,
+                json,
+                command,
+            })
+            .await
+        }
         Command::Doctor => doctor(),
     };
     std::process::exit(code);
 }
 
-async fn run(
-    project: Option<PathBuf>,
-    net: String,
-    timeout: Option<u64>,
-    json: bool,
-    command: Vec<String>,
-) -> i32 {
-    let network = match net.as_str() {
+async fn run(args: RunArgs) -> i32 {
+    let network = match args.net.as_str() {
         "on" => NetworkMode::On,
         "off" => NetworkMode::Off,
-        _ => {
-            eprintln!("agentbox: invalid --net value (expected on or off)");
-            let _ = std::io::stderr().flush();
-            return 125;
-        }
+        _ => return fail("invalid --net value (expected on or off)"),
+    };
+
+    let backend = match BackendKind::from_str(&args.backend) {
+        Ok(backend) => backend,
+        Err(_) => return fail("invalid --backend value (expected strict, bubblewrap or landlock)"),
     };
 
     let policy = match Policy::new(
-        project.unwrap_or_else(|| PathBuf::from(".")),
+        args.project.unwrap_or_else(|| PathBuf::from(".")),
         network,
-        timeout.map(Duration::from_secs),
+        args.timeout.map(Duration::from_secs),
     ) {
         Ok(policy) => policy,
-        Err(err) => {
-            eprintln!("agentbox: {err}");
-            let _ = std::io::stderr().flush();
-            return 125;
-        }
+        Err(err) => return fail(&err.to_string()),
     };
 
+    let plan = match plan(backend, args.best_effort) {
+        Ok(plan) => plan,
+        Err(err) => return fail(&err.to_string()),
+    };
+
+    for reason in &plan.unenforced {
+        eprintln!("agentbox: not enforced: {reason}");
+    }
+    let _ = std::io::stderr().flush();
+
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+    let json = args.json;
     let consumer = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             if json {
@@ -117,7 +149,7 @@ async fn run(
         }
     });
 
-    let outcome = match agentbox_core::run(&policy, &command, tx.clone()).await {
+    let outcome = match agentbox_core::run(&policy, &args.command, tx.clone(), &plan).await {
         Ok(outcome) => outcome,
         Err(err) => {
             eprintln!("agentbox: {err}");
@@ -137,6 +169,13 @@ async fn run(
     }
 }
 
+/// Report a fatal setup error on stderr and return the setup exit code.
+fn fail(message: &str) -> i32 {
+    eprintln!("agentbox: {message}");
+    let _ = std::io::stderr().flush();
+    125
+}
+
 fn doctor() -> i32 {
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|contents| contents.trim().to_string())
@@ -150,6 +189,13 @@ fn doctor() -> i32 {
         println!("{}: ok ({version})", backend.name());
     } else {
         println!("bubblewrap: missing");
+    }
+
+    let abi = landlock_abi();
+    if abi > 0 {
+        println!("landlock: ABI {abi}");
+    } else {
+        println!("landlock: ABI 0 (unavailable)");
     }
 
     let wsl = std::fs::read_to_string("/proc/version")

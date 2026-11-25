@@ -32,14 +32,20 @@ agentbox doctor
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--net <on\|off>` | `off` | Network namespace is isolated unless `on` is explicit |
 | `--timeout <seconds>` | none | Kill the run and its whole process tree when the deadline passes |
+| `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
+| `--best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
 | `--json` | off | Emit one versioned event per stdout line instead of raw child output |
 
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
 stderr. The child's exit code is passed through; `124` means timeout, `125`
 means a setup or policy error such as a missing `bwrap`.
 
-`doctor` reports the kernel version, bubblewrap availability and version, and
-whether WSL was detected.
+A required layer that cannot be applied is a setup error (exit 125) naming the
+missing protection. Explicitly selecting one layer prints what the other does
+not enforce.
+
+`doctor` reports the kernel version, bubblewrap availability and version, the
+Landlock ABI, and whether WSL was detected.
 
 ## Isolation applied to a Run
 
@@ -51,10 +57,15 @@ whether WSL was detected.
 - Read-only root filesystem with only the canonicalized project folder and the
   sandbox-local `HOME` writable, plus a private `/tmp`.
 - Whole process tree killed on timeout or when the run is killed.
+- A strict Run also applies Landlock inside the bubblewrap namespace: the
+  `agentbox-landlock` helper restricts filesystem rights to read-only system
+  paths plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`,
+  then `exec`s the command. Landlock alone cannot isolate the network or kill
+  a process tree.
 
-Not included yet: Landlock, resource limits, protected paths inside the
-project, the WSL `/mnt` guard, policy files, snapshots and undo. See
-[ROADMAP.md](ROADMAP.md) for the order in which those land.
+Not included yet: resource limits, protected paths inside the project, the WSL
+`/mnt` guard, policy files, snapshots and undo. See [ROADMAP.md](ROADMAP.md)
+for the order in which those land.
 
 ## JSON events
 

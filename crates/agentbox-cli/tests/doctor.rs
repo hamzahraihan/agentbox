@@ -31,4 +31,8 @@ fn doctor_reports_kernel_and_bubblewrap() {
         report.contains("kernel"),
         "doctor must report the kernel: {report}"
     );
+    assert!(
+        report.contains("landlock:") && report.contains("ABI"),
+        "doctor must report the Landlock ABI: {report}"
+    );
 }

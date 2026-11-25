@@ -1,9 +1,15 @@
-//! Spawning and supervising a command inside bubblewrap.
+//! Spawning and supervising a command under a layered isolation plan.
 //!
-//! The runner owns the child process lifecycle: it spawns bwrap, pumps stdout
-//! and stderr into [`Event`]s, enforces the policy timeout, and reports the
-//! exit status. Every observation reaches the caller through the event
-//! channel; nothing is printed here.
+//! The runner owns the child process lifecycle: it spawns the outermost layer
+//! of the [`RunPlan`], pumps stdout and stderr into [`Event`]s, enforces the
+//! policy timeout, and reports the exit status. Every observation reaches the
+//! caller through the event channel; nothing is printed here.
+//!
+//! When the plan includes [`BackendKind::Bubblewrap`], the child is `bwrap`
+//! and the Landlock helper (if present) is appended to its argv so it runs
+//! after bwrap's mounts complete. When the plan is Landlock only, the child
+//! is the `agentbox-landlock` helper itself, spawned with a cleared
+//! environment.
 
 use std::time::Duration;
 
@@ -12,9 +18,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
-use crate::backend::default_backend;
+use crate::backend::{bubblewrap_argv, landlock_argv, BackendKind, RunPlan};
 use crate::error::CoreError;
 use crate::events::Event;
+use crate::landlock;
 use crate::policy::Policy;
 
 /// How long to wait for output readers to drain after the child exits.
@@ -29,31 +36,25 @@ pub struct RunOutcome {
     pub timed_out: bool,
 }
 
-/// Run *command* inside bubblewrap under *policy*, reporting to *events*.
+/// Run *command* under *policy*, applying the layered plan in *plan*, and
+/// reporting to *events*.
 ///
-/// Returns [`CoreError::BackendUnavailable`] when bwrap is missing,
-/// [`CoreError::SpawnFailed`] when bwrap cannot be started, and
-/// [`CoreError::Io`] when waiting on the child fails.
+/// Returns [`CoreError::BackendUnavailable`] when no layer in the plan is
+/// available or a required helper is missing, [`CoreError::SpawnFailed`] when
+/// the outer process cannot be started, and [`CoreError::Io`] when waiting on
+/// the child fails. Any layer recorded in `plan.unenforced` is logged as a
+/// warning before the child starts.
 pub async fn run(
     policy: &Policy,
     command: &[String],
     events: UnboundedSender<Event>,
+    plan: &RunPlan,
 ) -> Result<RunOutcome, CoreError> {
-    let backend = default_backend();
-    if !backend.available() {
-        return Err(CoreError::BackendUnavailable(format!(
-            "{} not found",
-            backend.name()
-        )));
+    for detail in &plan.unenforced {
+        tracing::warn!(detail = %detail, "running with reduced isolation");
     }
 
-    let argv = backend.argv(policy, command)?;
-    let mut child = Command::new("bwrap")
-        .args(&argv)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(CoreError::SpawnFailed)?;
+    let mut child = spawn_layered(policy, command, plan)?;
 
     emit(
         &events,
@@ -94,6 +95,49 @@ pub async fn run(
         Some(status) => Ok(finish(status, &events)),
         None => Ok(report_timeout(&events)),
     }
+}
+
+/// Spawn the outermost layer of *plan* and wire its stdout/stderr to pipes.
+///
+/// Layers are applied outermost first: bubblewrap runs as the child and the
+/// Landlock helper (if any) is nested inside its argv; a Landlock-only plan
+/// spawns the helper directly with a cleared environment plus the allowlist.
+fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<Child, CoreError> {
+    if plan.layers.is_empty() {
+        return Err(CoreError::BackendUnavailable(
+            "no isolation layer available".to_string(),
+        ));
+    }
+
+    let has_bwrap = plan.layers.contains(&BackendKind::Bubblewrap);
+    let has_landlock = plan.layers.contains(&BackendKind::Landlock);
+
+    let mut cmd: Command;
+    if has_bwrap {
+        let helper = if has_landlock {
+            Some(landlock::helper_path()?)
+        } else {
+            None
+        };
+        let args = bubblewrap_argv(policy, command, helper.as_deref())?;
+        cmd = Command::new("bwrap");
+        cmd.args(args);
+    } else {
+        let helper = landlock::helper_path()?;
+        let args = landlock_argv(policy, command)?;
+        cmd = Command::new(&helper);
+        cmd.args(args);
+        cmd.env_clear();
+        for (key, value) in crate::backend::child_env(policy) {
+            cmd.env(key, value);
+        }
+        cmd.current_dir(&policy.project);
+    }
+
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    cmd.spawn().map_err(CoreError::SpawnFailed)
 }
 
 /// Report a normal exit and build the matching outcome.
