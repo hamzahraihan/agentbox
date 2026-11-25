@@ -1,0 +1,128 @@
+# ROADMAP.md
+
+Planned features for **agentbox**, grouped by priority. Some ideas are borrowed
+from Docker Sandboxes and adapted to lightweight, process-level isolation.
+Others are agentbox's own additions.
+
+Effort: **S** (a day or two), **M** (about a week), **L** (more than a week).
+
+## Positioning
+
+agentbox gives lightweight users straight-up isolation for AI coding agents,
+with near-zero startup cost and direct access to the project folder. It
+targets the realistic risks of using free or lower-trust models: accidental
+damage, prompt injection, leaked secrets, and runaway processes.
+
+It is deliberately **not** a microVM. See "Non-goals" at the bottom.
+
+## P0: MVP (weeks 1 to 3)
+
+| Feature | Why | Effort |
+|---|---|---|
+| Core runner: spawn, timeout, kill whole process tree, exit-code mapping | Foundation for everything | S |
+| Environment scrubbing with an allowlist | Stops API keys leaking | S |
+| bubblewrap backend | Fast first isolation | S |
+| Landlock backend (native, no external tool) | Technical centerpiece | M |
+| Resource limits: memory, CPU, processes, file size, output size | Contains runaway agents | M |
+| Policy defaults + config file | Strict by default, tunable | S |
+| Policy file protection | Agent must not be able to loosen its own rules | S |
+| Protected paths inside the project (`.git/hooks`, `.vscode/`, `.envrc`, `.github/workflows/`; hide `.env*`) | Blocks persistence through files that run later, outside the sandbox | S |
+| WSL guard: hide `/mnt/*` by default | Windows drives are otherwise reachable from WSL | S |
+| `agentbox doctor` | Reports kernel, Landlock ABI, bwrap, and WSL exposure | S |
+| Hostile test suite + positive tests | Makes the project credible | M |
+| Headless `--json` event output | Usable from scripts and agents | S |
+
+Done from P0: the first headless Run (issue #2) works with the bubblewrap
+backend, scrubbed environment, network-off default, process-tree cleanup,
+versioned JSON events and `doctor`. The remaining P0 items above are still
+open: Landlock, hard resource limits, policy file and protected paths, WSL
+`/mnt` guard, and the full hostile suite.
+
+## P1: Borrowed from Docker Sandboxes (weeks 3 to 5)
+
+Docker Sandboxes uses microVMs, network allow/deny lists, runtime credential
+injection, disposable environments, and one experience across many agents.
+These are the parts that translate to a lightweight design.
+
+### 1. Network control (M)
+
+- Stage 1: network off by default (network namespace), `--net=on` as an
+  explicit opt-in.
+- Stage 2: allowlist. Run a small local filtering proxy outside the sandbox
+  and expose it inside through a Unix socket. With the network namespace on,
+  that socket is the agent's only route out, so ignoring `HTTPS_PROXY` gains
+  nothing.
+- Filter by hostname from the CONNECT request. No TLS interception needed.
+- Optional denylist on top of the allowlist.
+
+### 2. Credential injection (M)
+
+- The real API key lives only in the proxy, outside the sandbox.
+- The agent gets a placeholder key and a base URL pointing at the proxy. The
+  proxy adds the real credential for configured upstream hosts.
+- Result: even a fully compromised or prompt-injected agent cannot read the
+  key, because it never has it.
+- Limit: only works for agents and models with a configurable base URL.
+  Document that honestly.
+
+### 3. Disposable, resettable sessions (M)
+
+- Before a run, snapshot the project (a hidden git ref, or a copy when the
+  project is not a git repo).
+- `agentbox undo` restores the snapshot.
+- Optional overlay mode: the agent works on a copy, you review the diff, then
+  `agentbox apply` merges it back.
+
+### 4. Agent presets (S)
+
+- `agentbox run --agent <name> -- ...` with bundled policies for common
+  agents (Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider and similar).
+- Each preset lists the read paths, config directories, and network hosts that
+  agent legitimately needs.
+
+### 5. Stack templates (S)
+
+- Ready policies for Python, Node, Rust, and Go projects, so common toolchains
+  work without hand-tuning.
+
+## P2: agentbox's own additions (weeks 5 to 7)
+
+| Feature | What it does | Effort |
+|---|---|---|
+| Diff review (`agentbox diff`) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
+| Budget guards | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
+| Install mode | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, then off | M |
+| Learning mode | Records what a program tries to access and suggests a policy | M |
+| Violation log + TUI approvals | Live feed of denied actions; "allow once" restarts the command with an updated policy (Landlock cannot be loosened after start) | M |
+| Honeypot canaries | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Great demo against prompt injection. Detection is the hard part, so document its limits | M |
+| Output sanitization | Strip terminal escape sequences from child output before display | S |
+| Daemon mode + `attach` | Run headless, attach the TUI later, like tmux | L |
+
+## P3: Stretch goals
+
+- seccomp filter to block dangerous syscalls.
+- cgroups v2 for hard memory and CPU caps.
+- MCP tool server so agents call `run_command` and file tools that always go
+  through the sandbox.
+- Windows-native backend (Job Objects + AppContainer) behind the same
+  `Backend` trait.
+- Optional "paranoid mode" with a microVM backend (needs KVM, so test whether
+  your environment supports it before committing).
+
+## Non-goals (deliberately not copied from Docker Sandboxes)
+
+- A custom VMM or a per-session kernel.
+- A private Docker daemon for the agent.
+- Cloud-hosted sandboxes.
+- Workspace sync. agentbox works directly on the project folder.
+
+## Suggested milestones
+
+| Milestone | Contents |
+|---|---|
+| M1 | P0 core, bwrap backend, headless run |
+| M2 | Landlock backend, limits, protected paths, WSL guard, `doctor` |
+| M3 | Hostile test suite, benchmarks, first release |
+| M4 | Network control + credential proxy |
+| M5 | Undo/apply, presets, templates |
+| M6 | Diff review, budget guards, TUI |

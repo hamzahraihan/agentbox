@@ -1,0 +1,18 @@
+# Local agent session state
+.omo/
+
+# Windows "mark of the web" metadata copied with downloaded files
+*Zone.Identifier
+
+# Rust build output
+/target/
+
+# Local secrets and environment overrides
+.env
+.env.*
+!.env.example
+
+# Local machine state
+.DS_Store
+Thumbs.db
+*.log
