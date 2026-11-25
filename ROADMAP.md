@@ -34,11 +34,12 @@ It is deliberately **not** a microVM. See "Non-goals" at the bottom.
 
 Done from P0: the first headless Run (issue #2) works with the bubblewrap
 backend, scrubbed environment, network-off default, process-tree cleanup,
-versioned JSON events and `doctor`. The remaining P0 items above are still
-open: Landlock, hard resource limits, policy file and protected paths, WSL
-`/mnt` guard, and the full hostile suite. Layered bubblewrap plus Landlock
-with fail-closed backend selection and `doctor`'s ABI report (issue #3) is
-also done.
+versioned JSON events and `doctor`. Layered bubblewrap plus Landlock with
+fail-closed backend selection and `doctor`'s ABI report (issue #3) is done.
+The TOML Policy file with defaults/config/CLI precedence, protected paths,
+hidden `.env*` files and the WSL `/mnt` guard (issue #4) is done, with hostile
+tests for each. The remaining P0 items are hard resource limits and the full
+hostile suite.
 
 ## P1: Borrowed from Docker Sandboxes (weeks 3 to 5)
 

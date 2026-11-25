@@ -1,14 +1,13 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::str::FromStr;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 
 use agentbox_core::backend::{default_backend, plan, BackendKind};
+use agentbox_core::config::{resolve, CliOverrides};
 use agentbox_core::landlock::{enforced_abi, landlock_abi};
-use agentbox_core::{Event, EventEnvelope, NetworkMode, Policy};
+use agentbox_core::{Event, EventEnvelope, Policy};
 
 #[derive(Parser, Debug)]
 #[command(name = "agentbox", version, about)]
@@ -22,14 +21,22 @@ enum Command {
     Run {
         #[arg(long)]
         project: Option<PathBuf>,
-        #[arg(long, default_value = "off")]
-        net: String,
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        #[arg(long, value_name = "on|off")]
+        net: Option<String>,
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
-        #[arg(long, default_value = "strict")]
-        backend: String,
+        #[arg(long)]
+        backend: Option<String>,
         #[arg(long)]
         best_effort: bool,
+        #[arg(long, overrides_with = "best_effort")]
+        no_best_effort: bool,
+        #[arg(long)]
+        allow_dotenv: bool,
+        #[arg(long)]
+        allow_mnt: bool,
         #[arg(long)]
         json: bool,
         #[arg(last = true, required = true)]
@@ -41,10 +48,14 @@ enum Command {
 /// Everything `run` needs from the command line.
 struct RunArgs {
     project: Option<PathBuf>,
-    net: String,
+    config: Option<PathBuf>,
+    net: Option<String>,
     timeout: Option<u64>,
-    backend: String,
+    backend: Option<String>,
     best_effort: bool,
+    no_best_effort: bool,
+    allow_dotenv: bool,
+    allow_mnt: bool,
     json: bool,
     command: Vec<String>,
 }
@@ -55,19 +66,27 @@ async fn main() {
     let code = match cli.command {
         Command::Run {
             project,
+            config,
             net,
             timeout,
             backend,
             best_effort,
+            no_best_effort,
+            allow_dotenv,
+            allow_mnt,
             json,
             command,
         } => {
             run(RunArgs {
                 project,
+                config,
                 net,
                 timeout,
                 backend,
                 best_effort,
+                no_best_effort,
+                allow_dotenv,
+                allow_mnt,
                 json,
                 command,
             })
@@ -79,33 +98,48 @@ async fn main() {
 }
 
 async fn run(args: RunArgs) -> i32 {
-    let network = match args.net.as_str() {
-        "on" => NetworkMode::On,
-        "off" => NetworkMode::Off,
-        _ => return fail("invalid --net value (expected on or off)"),
+    let project = args.project.unwrap_or_else(|| PathBuf::from("."));
+    let best_effort = if args.no_best_effort {
+        Some(false)
+    } else if args.best_effort {
+        Some(true)
+    } else {
+        None
+    };
+    let overrides = CliOverrides {
+        net: args.net,
+        timeout: args.timeout,
+        backend: args.backend,
+        best_effort,
+        allow_dotenv: args.allow_dotenv.then_some(true),
+        allow_mnt: args.allow_mnt.then_some(true),
     };
 
-    let backend = match BackendKind::from_str(&args.backend) {
-        Ok(backend) => backend,
-        Err(_) => return fail("invalid --backend value (expected strict, bubblewrap or landlock)"),
+    let (settings, notices) = match resolve(&project, args.config.as_deref(), &overrides) {
+        Ok(resolved) => resolved,
+        Err(err) => return fail(&err.to_string()),
     };
+    for notice in &notices {
+        eprintln!("agentbox: {notice}");
+    }
 
-    let policy = match Policy::new(
-        args.project.unwrap_or_else(|| PathBuf::from(".")),
-        network,
-        args.timeout.map(Duration::from_secs),
-    ) {
+    let policy = match Policy::new(&project, &settings) {
         Ok(policy) => policy,
         Err(err) => return fail(&err.to_string()),
     };
 
-    let plan = match plan(backend, args.best_effort) {
+    let plan = match plan(settings.backend, settings.best_effort) {
         Ok(plan) => plan,
         Err(err) => return fail(&err.to_string()),
     };
 
     for reason in &plan.unenforced {
         eprintln!("agentbox: not enforced: {reason}");
+    }
+    if !plan.layers.contains(&BackendKind::Bubblewrap) {
+        eprintln!(
+            "agentbox: not enforced: protected paths and hidden /mnt or .env* files need bubblewrap"
+        );
     }
     let _ = std::io::stderr().flush();
 

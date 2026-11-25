@@ -1,8 +1,9 @@
 # agentbox
 
 Runs a command in a restricted environment so it can only change the project
-folder it was started in. This release implements the first headless Run with
-[bubblewrap][bwrap] isolation (issue #2).
+folder it was started in. This release implements the headless Run with layered
+[bubblewrap][bwrap] and Landlock isolation, a Policy file, protected paths and
+the WSL `/mnt` guard (issues #2 to #4).
 
 **This is process-level isolation, not a microVM.** Read the
 [threat model](AGENTS.md#3-threat-model) before relying on it. The guarantees
@@ -33,7 +34,10 @@ agentbox doctor
 | `--net <on\|off>` | `off` | Network namespace is isolated unless `on` is explicit |
 | `--timeout <seconds>` | none | Kill the run and its whole process tree when the deadline passes |
 | `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
-| `--best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
+| `--best-effort` / `--no-best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
+| `--config <path>` | `~/.config/agentbox/config.toml` | Policy file to load; a named missing file is a setup error |
+| `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged |
+| `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
 | `--json` | off | Emit one versioned event per stdout line instead of raw child output |
 
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
@@ -46,6 +50,26 @@ not enforce.
 
 `doctor` reports the kernel version, bubblewrap availability and version, the
 Landlock ABI, and whether WSL was detected.
+
+## Policy file and precedence
+
+The Policy file is TOML at `~/.config/agentbox/config.toml`. Every key is
+optional; a missing default file means built-in defaults.
+
+```toml
+net = "off"
+timeout = 60
+backend = "strict"
+best_effort = false
+allow_dotenv = false
+allow_mnt = false
+```
+
+Layers apply from weakest to strongest: built-in defaults, then the config
+file, then CLI flags. A config path named with `--config` must exist and must be
+outside the project folder, so the sandboxed command cannot edit its own rules.
+Stack templates and Presets will sit below the config file when they land
+([ADR 0011](docs/adr/0011-policy-layer-precedence.md)).
 
 ## Isolation applied to a Run
 
@@ -61,11 +85,21 @@ Landlock ABI, and whether WSL was detected.
   `agentbox-landlock` helper restricts filesystem rights to read-only system
   paths plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`,
   then `exec`s the command. Landlock alone cannot isolate the network or kill
-  a process tree.
+   a process tree.
+- `.git/hooks`, `.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` are
+  read-only even though the rest of the project is writable. `.env*` entries
+  are mounted over with an unreadable empty file: reads fail, and their original
+  size and timestamps are not visible. Directory entries remain visible.
+- Under WSL, `/mnt/*` is hidden by default so Windows drives are unreachable.
 
-Not included yet: resource limits, protected paths inside the project, the WSL
-`/mnt` guard, policy files, snapshots and undo. See [ROADMAP.md](ROADMAP.md)
-for the order in which those land.
+These mount-based protections need bubblewrap. Without its layer, agentbox
+prints them on stderr as not enforced; use `--backend strict` or
+`--backend bubblewrap` to require them. Opting out with `--allow-dotenv` or
+`--allow-mnt` (or the matching config keys) is always reported on stderr.
+
+Not included yet: hard resource limits, snapshots and undo, Presets, Stack
+templates and the violation log. See [ROADMAP.md](ROADMAP.md) for the order in
+which those land.
 
 ## JSON events
 
@@ -93,8 +127,10 @@ cargo test --workspace
 
 The tests drive the built binary against throwaway directories with a fake
 `HOME` and a loopback listener; they need no network access or real secrets.
-`tests/escape_write.rs`, `tests/escape_env.rs`, `tests/escape_net.rs` and
-`tests/cleanup.rs` cover the denial guarantees; `tests/positive.rs` proves
-`git`, `python` and `cargo` still work inside the project.
+`tests/escape_write.rs`, `tests/escape_env.rs`, `tests/escape_net.rs`,
+`tests/escape_protected.rs`, `tests/escape_dotenv.rs`, `tests/escape_mnt.rs`,
+`tests/project_root.rs`, `tests/config.rs` and `tests/cleanup.rs` cover the
+denial guarantees; `tests/positive.rs` proves `git`, `python` and `cargo` still
+work inside the project.
 
 [bwrap]: https://github.com/containers/bubblewrap

@@ -351,6 +351,27 @@ pub fn bubblewrap_argv(
     push_bind(&mut args, &policy.sandbox_home);
     push_bind(&mut args, &policy.project);
 
+    // These mounts must follow the writable project bind so they override it.
+    for path in &policy.protected {
+        args.push("--ro-bind".into());
+        args.push(path.as_os_str().to_owned());
+        args.push(path.as_os_str().to_owned());
+    }
+    for path in &policy.hidden {
+        args.push("--ro-bind".into());
+        args.push(policy.hidden_placeholder.as_os_str().to_owned());
+        args.push(path.as_os_str().to_owned());
+    }
+    for path in &policy.hidden_dirs {
+        args.push("--ro-bind".into());
+        args.push(policy.hidden_dir_placeholder.as_os_str().to_owned());
+        args.push(path.as_os_str().to_owned());
+    }
+    if policy.hide_mnt {
+        args.push("--tmpfs".into());
+        args.push("/mnt".into());
+    }
+
     args.push("--chdir".into());
     args.push(policy.project.as_os_str().to_owned());
 
@@ -391,8 +412,12 @@ pub fn landlock_argv(policy: &Policy, command: &[String]) -> Result<Vec<OsString
         "/tmp".into(),
         "--rw".into(),
         "/dev/null".into(),
-        "--".into(),
     ];
+    for path in &policy.protected {
+        args.push("--ro".into());
+        args.push(path.as_os_str().to_owned());
+    }
+    args.push("--".into());
     for arg in command {
         args.push(arg.into());
     }

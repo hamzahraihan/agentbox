@@ -10,6 +10,7 @@
 //! `tokio::sync::mpsc` channel; nothing here prints to the terminal.
 
 pub mod backend;
+pub mod config;
 pub mod error;
 pub mod events;
 pub mod landlock;
@@ -19,6 +20,7 @@ pub mod runner;
 pub use backend::{
     Backend, BackendKind, BackendStatus, BubblewrapBackend, LandlockBackend, RunPlan,
 };
+pub use config::{resolve, CliOverrides, Settings};
 pub use error::CoreError;
 pub use events::{Event, EventEnvelope};
 pub use policy::{NetworkMode, Policy};
