@@ -68,7 +68,7 @@ async fn main() {
 
 async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     let json = flags.json;
-    let prepared = match setup::prepare(flags, command) {
+    let prepared = match setup::prepare(flags, command, None) {
         Ok(prepared) => prepared,
         Err(err) => return fail(&err),
     };

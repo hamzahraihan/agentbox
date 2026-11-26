@@ -83,7 +83,7 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         return crate::fail("tui requires a terminal on stdout");
     }
 
-    let prepared = match setup::prepare(flags, command) {
+    let prepared = match setup::prepare(flags, command, None) {
         Ok(prepared) => prepared,
         Err(err) => return crate::fail(&err),
     };

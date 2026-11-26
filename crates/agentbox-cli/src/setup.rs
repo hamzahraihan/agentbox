@@ -5,15 +5,16 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+use tokio::sync::mpsc;
 
 use agentbox_core::backend::{plan, BackendKind, RunPlan};
 use agentbox_core::config::{resolve, CliOverrides};
-use agentbox_core::{Policy, RunOutcome};
+use agentbox_core::{Event, Policy, RunOutcome};
 
 use crate::fuse_view;
 
 /// Flags shared by `run` and `tui`.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct RunFlags {
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -73,7 +74,11 @@ impl Drop for PreparedRun {
 }
 
 /// Apply the Policy layers and mount the filtered view if required.
-pub fn prepare(flags: RunFlags, command: Vec<String>) -> Result<PreparedRun, String> {
+pub fn prepare(
+    flags: RunFlags,
+    command: Vec<String>,
+    events: Option<mpsc::UnboundedSender<Event>>,
+) -> Result<PreparedRun, String> {
     let project = flags.project.unwrap_or_else(|| PathBuf::from("."));
     let best_effort = if flags.no_best_effort {
         Some(false)
@@ -123,7 +128,11 @@ pub fn prepare(flags: RunFlags, command: Vec<String>) -> Result<PreparedRun, Str
             std::env::temp_dir().join(format!("agentbox-view-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&mountpoint)
             .map_err(|err| format!("cannot create filtered project view: {err}"))?;
-        match fuse_view::mount(&policy.project, &mountpoint) {
+        let mounted = match events {
+            Some(sender) => fuse_view::mount_with_events(&policy.project, &mountpoint, sender),
+            None => fuse_view::mount(&policy.project, &mountpoint),
+        };
+        match mounted {
             Ok(session) => {
                 policy.project_view = Some(mountpoint.clone());
                 if let Err(err) = spawn_watchdog(&mountpoint) {
