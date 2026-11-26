@@ -4,6 +4,7 @@
 //! config file) and read by the backend and the runner. It owns the temporary
 //! home directory it creates and removes it on drop.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -96,6 +97,7 @@ impl Policy {
                 })?);
             }
         }
+        refuse_hard_links(&project)?;
         let hide_mnt = wsl_detected() && !settings.allow_mnt;
 
         let sandbox_home = std::env::temp_dir().join(format!(
@@ -136,6 +138,33 @@ fn user_home() -> Option<PathBuf> {
         return None;
     }
     PathBuf::from(home).canonicalize().ok()
+}
+
+fn refuse_hard_links(project: &Path) -> Result<(), CoreError> {
+    let mut pending = vec![project.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|err| CoreError::ProjectRootRefused(format!("cannot list project: {err}")))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+                CoreError::ProjectRootRefused(format!("cannot stat {path:?}: {err}"))
+            })?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() && meta.nlink() > 1 {
+                return Err(CoreError::ProjectRootRefused(format!(
+                    "refusing to run: {} is a hard link, which can alias files outside the project",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn wsl_detected() -> bool {
