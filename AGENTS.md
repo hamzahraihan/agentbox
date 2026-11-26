@@ -64,24 +64,26 @@ Any documentation that says "secure" or "isolated" must link to this section.
 ```
 crates/
   agentbox-core/   policy, backends, runner, event stream (no UI code)
-  agentbox-cli/    headless commands (clap)
-  agentbox-tui/    ratatui dashboard
-tests/
-  escape_attempts.rs   hostile-program suite
-  positive.rs          normal tools must still work
+  agentbox-cli/    headless commands (clap); integration tests in tests/
 ```
+
+The hostile suite and `positive.rs` live in `crates/agentbox-cli/tests/`.
+The TUI crate is planned, not present yet.
 
 ## 6. Commands
 
+Run `./scripts/check.sh` before every commit. The `.githooks/pre-commit`
+hook runs the same script when enabled with
+`git config core.hooksPath .githooks`.
+
 ```bash
-cargo fmt --all
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test -p agentbox-core --test escape_attempts
 cargo run -p agentbox-cli -- doctor
 ```
 
-All of the first three must pass before any commit is considered done.
+The first three must pass before any commit is considered done.
 
 ## 7. Architecture rules
 
@@ -181,7 +183,7 @@ agentbox undo --project <dir>
 
 ## 13. Definition of done
 
-- [ ] `fmt`, `clippy -D warnings`, and the full test suite pass.
+- [ ] `./scripts/check.sh` passes (see §6).
 - [ ] New behavior has tests, including at least one negative (escape) test
       for anything security-related.
 - [ ] Defaults are still strict.
