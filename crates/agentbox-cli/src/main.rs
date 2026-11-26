@@ -19,6 +19,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at startup; the size of the Run variant has no runtime cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
     Run {
@@ -40,6 +42,20 @@ enum Command {
         allow_dotenv: bool,
         #[arg(long)]
         allow_mnt: bool,
+        #[arg(long, value_name = "BYTES")]
+        memory_limit: Option<u64>,
+        #[arg(long, value_name = "SECONDS")]
+        cpu_limit: Option<u64>,
+        #[arg(long)]
+        process_limit: Option<u64>,
+        #[arg(long, value_name = "BYTES")]
+        file_size_limit: Option<u64>,
+        #[arg(long, value_name = "BYTES")]
+        output_size_limit: Option<u64>,
+        #[arg(long)]
+        max_files_changed: Option<u64>,
+        #[arg(long)]
+        max_processes_spawned: Option<u64>,
         #[arg(long)]
         json: bool,
         #[arg(last = true, required = true)]
@@ -64,6 +80,13 @@ struct RunArgs {
     no_best_effort: bool,
     allow_dotenv: bool,
     allow_mnt: bool,
+    memory_limit: Option<u64>,
+    cpu_limit: Option<u64>,
+    process_limit: Option<u64>,
+    file_size_limit: Option<u64>,
+    output_size_limit: Option<u64>,
+    max_files_changed: Option<u64>,
+    max_processes_spawned: Option<u64>,
     json: bool,
     command: Vec<String>,
 }
@@ -82,6 +105,13 @@ async fn main() {
             no_best_effort,
             allow_dotenv,
             allow_mnt,
+            memory_limit,
+            cpu_limit,
+            process_limit,
+            file_size_limit,
+            output_size_limit,
+            max_files_changed,
+            max_processes_spawned,
             json,
             command,
         } => {
@@ -95,6 +125,13 @@ async fn main() {
                 no_best_effort,
                 allow_dotenv,
                 allow_mnt,
+                memory_limit,
+                cpu_limit,
+                process_limit,
+                file_size_limit,
+                output_size_limit,
+                max_files_changed,
+                max_processes_spawned,
                 json,
                 command,
             })
@@ -122,6 +159,13 @@ async fn run(args: RunArgs) -> i32 {
         best_effort,
         allow_dotenv: args.allow_dotenv.then_some(true),
         allow_mnt: args.allow_mnt.then_some(true),
+        memory_limit: args.memory_limit,
+        cpu_limit: args.cpu_limit,
+        process_limit: args.process_limit,
+        file_size_limit: args.file_size_limit,
+        output_size_limit: args.output_size_limit,
+        max_files_changed: args.max_files_changed,
+        max_processes_spawned: args.max_processes_spawned,
     };
 
     let (settings, notices) = match resolve(&project, args.config.as_deref(), &overrides) {
@@ -235,7 +279,9 @@ async fn run(args: RunArgs) -> i32 {
 
     unmount_view(fuse_session, view_mountpoint);
 
-    if outcome.timed_out {
+    if outcome.limit_hit {
+        123
+    } else if outcome.timed_out {
         124
     } else {
         outcome.code.unwrap_or(1)
