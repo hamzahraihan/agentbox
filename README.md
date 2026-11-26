@@ -68,6 +68,13 @@ Landlock ABI, and whether WSL was detected.
 `agentbox tui --project <dir> [flags] -- <command...>` starts a Run and shows
 live Runs, Violations and Limit hits. `q` or `Esc` quits the view.
 
+When the TUI reports a hidden `.env*` denial, it stops the denied Run and asks
+for confirmation. The prompt names the one-Run Policy change
+(`allow_dotenv=true`) and warns that side effects from the denied Run may
+repeat. Only `y` starts a fresh Run with that opt-out; the config file is never
+changed and the next Run is strict again. Kernel-level EACCES denials from
+bubblewrap or Landlock remain invisible.
+
 `agentbox log --project <dir> [--tail]` prints recorded violations for that
 project; `--tail` shows only the last 20.
 

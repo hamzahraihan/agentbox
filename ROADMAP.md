@@ -99,7 +99,8 @@ These are the parts that translate to a lightweight design.
 | Budget guards | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
 | Install mode | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, then off | M |
 | Learning mode | Records what a program tries to access and suggests a policy | M |
-| Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard; "allow once" approvals remain a separate item (issue #12) because Landlock cannot be loosened after start | M |
+| Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
+| Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
 | Honeypot canaries | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Great demo against prompt injection. Detection is the hard part, so document its limits | M |
 | Output sanitization | Strip terminal escape sequences from child output before display | S |
 | Daemon mode + `attach` | Run headless, attach the TUI later, like tmux | L |

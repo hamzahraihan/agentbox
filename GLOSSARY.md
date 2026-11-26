@@ -52,6 +52,10 @@ _Avoid_: language profile
 A configurable soft stop on files changed or processes spawned during a run.
 _Avoid_: soft limit, threshold
 
+**Allow once**:
+A confirmed, one-Run Policy opt-out after an observable denial.
+_Avoid_: permanent exception, silent retry
+
 **Install mode**:
 A named host-allowlist policy for dependency installs.
 _Avoid_: install session
