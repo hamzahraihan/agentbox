@@ -65,6 +65,12 @@ not enforce.
 `doctor` reports the kernel version, bubblewrap availability and version, the
 Landlock ABI, and whether WSL was detected.
 
+`agentbox tui --project <dir> [flags] -- <command...>` starts a Run and shows
+live Runs, Violations and Limit hits. `q` or `Esc` quits the view.
+
+`agentbox log --project <dir> [--tail]` prints recorded violations for that
+project; `--tail` shows only the last 20.
+
 ## Policy file and precedence
 
 The Policy file is TOML at `~/.config/agentbox/config.toml`. Every key is
@@ -129,8 +135,8 @@ agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
 agentbox is killed with `SIGKILL`. Opting out with `--allow-dotenv` or
 `--allow-mnt` (or the matching config keys) is always reported on stderr.
 
-Not included yet: snapshots and undo, Presets, Stack templates and the
-violation log. See [ROADMAP.md](ROADMAP.md) for the order in which those land.
+Not included yet: snapshots and undo, Presets and Stack templates. See
+[ROADMAP.md](ROADMAP.md) for the order in which those land.
 
 ## JSON events
 
@@ -149,6 +155,17 @@ Other event types: `stderr` (`text`) and `limit_hit` (`kind`, for example
 `"output size limit"`, `"files changed budget"` or `"processes spawned budget"`).
 On timeout the final `exited` event has `code: null` and `timed_out: true`; on
 other limit hits it has `code: null` and `timed_out: false`.
+
+## Violation log
+
+Limit hits are appended as JSONL to `~/.config/agentbox/violations.jsonl`,
+outside the project so a Run cannot rewrite its own history. Each record has
+`ts` (unix seconds), `project` and `kind`; command arguments are never stored.
+
+The log covers observable limit hits only. Bubblewrap and Landlock deny some
+accesses with silent EACCES and emit no event, so the log is not a complete
+feed of denied accesses; tracing those would require machinery outside the v1
+design ([ADR 0009](docs/adr/0009-violation-log-scope.md)).
 
 ## Verification
 
