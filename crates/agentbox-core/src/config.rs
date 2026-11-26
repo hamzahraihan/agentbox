@@ -286,3 +286,86 @@ fn load(explicit: Option<&Path>) -> Result<(ConfigFile, Option<PathBuf>), CoreEr
 fn invalid(key: &str, value: &str, expected: &str) -> CoreError {
     CoreError::Config(format!("invalid {key} {value:?}; expected {expected}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock must be after the epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("agentbox-config-{nanos}"));
+            std::fs::create_dir_all(&path).expect("create a temporary config root");
+            Self(path)
+        }
+
+        fn project(&self) -> PathBuf {
+            let project = self.0.join("project");
+            std::fs::create_dir_all(&project).expect("create a temporary project");
+            project
+        }
+
+        fn config(&self) -> PathBuf {
+            let config = self.0.join("config.toml");
+            std::fs::write(&config, "").expect("create an empty policy file");
+            config
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn explicit_zero_is_unlimited_for_every_limit() {
+        let root = TempRoot::new();
+        let project = root.project();
+        let config = root.config();
+        let overrides = CliOverrides {
+            timeout: Some(0),
+            memory_limit: Some(0),
+            cpu_limit: Some(0),
+            process_limit: Some(0),
+            file_size_limit: Some(0),
+            output_size_limit: Some(0),
+            max_files_changed: Some(0),
+            max_processes_spawned: Some(0),
+            ..CliOverrides::default()
+        };
+        let (settings, _) = resolve(&project, Some(&config), &overrides)
+            .expect("an explicit policy file must load");
+
+        assert!(settings.timeout.is_none());
+        assert!(settings.memory_limit.is_none());
+        assert!(settings.cpu_limit.is_none());
+        assert!(settings.process_limit.is_none());
+        assert!(settings.file_size_limit.is_none());
+        assert!(settings.output_size_limit.is_none());
+        assert!(settings.max_files_changed.is_none());
+        assert!(settings.max_processes_spawned.is_none());
+    }
+
+    #[test]
+    fn unlimited_process_limit_leaves_the_derived_spawn_budget_unlimited() {
+        let root = TempRoot::new();
+        let project = root.project();
+        let config = root.config();
+        let overrides = CliOverrides {
+            process_limit: Some(0),
+            ..CliOverrides::default()
+        };
+        let (settings, _) = resolve(&project, Some(&config), &overrides)
+            .expect("an explicit policy file must load");
+
+        assert!(settings.process_limit.is_none());
+        assert!(settings.max_processes_spawned.is_none());
+    }
+}
