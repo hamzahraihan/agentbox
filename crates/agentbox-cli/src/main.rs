@@ -1,3 +1,4 @@
+mod display;
 mod fuse_view;
 mod violations;
 
