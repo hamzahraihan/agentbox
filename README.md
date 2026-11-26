@@ -93,14 +93,16 @@ Stack templates and Presets will sit below the config file when they land
   listing all fail for them, while ordinary reads and writes reach the real
   project folder. A Run refuses to start if the view cannot be mounted.
 - Under WSL, `/mnt/*` is hidden by default so Windows drives are unreachable.
+- A project containing a hard link is refused: a hard link inside the project
+  can alias a file outside it, so a write through the link would escape.
 
 A Landlock-only Run applies the same mount protections through the helper's
 private user/mount namespace, then drops all capabilities so the command cannot
 unmount them. It does not get a writable `/tmp`, or network/PID namespaces;
 `doctor` and the run notices report what is missing. The filtered view needs
 `/dev/fuse` and `fusermount3`; it uses `fuser`'s pure-Rust ABI, not libfuse.
-agentbox unmounts it when the Run ends, but killing agentbox itself with
-`SIGKILL` can leave the mount behind. Opting out with `--allow-dotenv` or
+agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
+agentbox is killed with `SIGKILL`. Opting out with `--allow-dotenv` or
 `--allow-mnt` (or the matching config keys) is always reported on stderr.
 
 Not included yet: hard resource limits, snapshots and undo, Presets, Stack
