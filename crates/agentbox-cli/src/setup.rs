@@ -1,0 +1,248 @@
+//! Shared policy, backend and filtered-view setup for Run commands.
+
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+
+use agentbox_core::backend::{plan, BackendKind, RunPlan};
+use agentbox_core::config::{resolve, CliOverrides};
+use agentbox_core::{Policy, RunOutcome};
+
+use crate::fuse_view;
+
+/// Flags shared by `run` and `tui`.
+#[derive(Args, Debug)]
+pub struct RunFlags {
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    #[arg(long, value_name = "on|off")]
+    pub net: Option<String>,
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<u64>,
+    #[arg(long)]
+    pub backend: Option<String>,
+    #[arg(long)]
+    pub best_effort: bool,
+    #[arg(long, overrides_with = "best_effort")]
+    pub no_best_effort: bool,
+    #[arg(long)]
+    pub allow_dotenv: bool,
+    #[arg(long)]
+    pub allow_mnt: bool,
+    #[arg(long, value_name = "BYTES")]
+    pub memory_limit: Option<u64>,
+    #[arg(long, value_name = "SECONDS")]
+    pub cpu_limit: Option<u64>,
+    #[arg(long)]
+    pub process_limit: Option<u64>,
+    #[arg(long, value_name = "BYTES")]
+    pub file_size_limit: Option<u64>,
+    #[arg(long, value_name = "BYTES")]
+    pub output_size_limit: Option<u64>,
+    #[arg(long)]
+    pub max_files_changed: Option<u64>,
+    #[arg(long)]
+    pub max_processes_spawned: Option<u64>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// A Run ready to start. Dropping it unmounts the filtered view.
+pub struct PreparedRun {
+    pub policy: Policy,
+    pub plan: RunPlan,
+    pub command: Vec<String>,
+    view: Option<(fuser::BackgroundSession, PathBuf)>,
+}
+
+impl Drop for PreparedRun {
+    fn drop(&mut self) {
+        if let Some((session, mountpoint)) = self.view.take() {
+            if let Err(err) = session.umount_and_join() {
+                eprintln!("agentbox: cannot unmount filtered project view: {err}");
+            }
+            if let Err(err) = std::fs::remove_dir(&mountpoint) {
+                eprintln!("agentbox: cannot remove filtered project view: {err}");
+            }
+        }
+    }
+}
+
+/// Apply the Policy layers and mount the filtered view if required.
+pub fn prepare(flags: RunFlags, command: Vec<String>) -> Result<PreparedRun, String> {
+    let project = flags.project.unwrap_or_else(|| PathBuf::from("."));
+    let best_effort = if flags.no_best_effort {
+        Some(false)
+    } else if flags.best_effort {
+        Some(true)
+    } else {
+        None
+    };
+    let overrides = CliOverrides {
+        net: flags.net,
+        timeout: flags.timeout,
+        backend: flags.backend,
+        best_effort,
+        allow_dotenv: flags.allow_dotenv.then_some(true),
+        allow_mnt: flags.allow_mnt.then_some(true),
+        memory_limit: flags.memory_limit,
+        cpu_limit: flags.cpu_limit,
+        process_limit: flags.process_limit,
+        file_size_limit: flags.file_size_limit,
+        output_size_limit: flags.output_size_limit,
+        max_files_changed: flags.max_files_changed,
+        max_processes_spawned: flags.max_processes_spawned,
+    };
+
+    let (settings, notices) =
+        resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;
+    for notice in notices {
+        eprintln!("agentbox: {notice}");
+    }
+    let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
+    let plan = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
+    for reason in &plan.unenforced {
+        eprintln!("agentbox: not enforced: {reason}");
+    }
+    if !plan.layers.contains(&BackendKind::Bubblewrap) {
+        eprintln!("agentbox: not enforced: private /tmp, PID and network namespaces");
+    }
+    let _ = std::io::stderr().flush();
+
+    let mut view = None;
+    if !settings.allow_dotenv {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let mountpoint =
+            std::env::temp_dir().join(format!("agentbox-view-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&mountpoint)
+            .map_err(|err| format!("cannot create filtered project view: {err}"))?;
+        match fuse_view::mount(&policy.project, &mountpoint) {
+            Ok(session) => {
+                policy.project_view = Some(mountpoint.clone());
+                if let Err(err) = spawn_watchdog(&mountpoint) {
+                    if let Err(unmount_err) = session.umount_and_join() {
+                        eprintln!("agentbox: cannot unmount filtered project view: {unmount_err}");
+                    }
+                    let _ = std::fs::remove_dir(&mountpoint);
+                    return Err(format!("cannot start filtered view watchdog: {err}"));
+                }
+                view = Some((session, mountpoint));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir(&mountpoint);
+                return Err(format!("cannot mount filtered project view: {err}"));
+            }
+        }
+    }
+    Ok(PreparedRun {
+        policy,
+        plan,
+        command,
+        view,
+    })
+}
+
+/// Map a Run outcome to the CLI exit code.
+pub fn exit_code(outcome: &RunOutcome) -> i32 {
+    if outcome.limit_hit {
+        123
+    } else if outcome.timed_out {
+        124
+    } else {
+        outcome.code.unwrap_or(1)
+    }
+}
+
+fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("__watchdog")
+        .arg("--mountpoint")
+        .arg(mountpoint)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: pre_exec runs in the forked child before exec. watchdog_pre_exec
+    // uses only async-signal-safe libc calls and performs no allocation or locking.
+    unsafe {
+        command.pre_exec(watchdog_pre_exec);
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+fn watchdog_pre_exec() -> std::io::Result<()> {
+    // SAFETY: prctl only sets this child's parent-death signal. SIGTERM is
+    // a valid signal number and prctl is async-signal-safe.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: an all-zero bit pattern is a valid empty sigset_t.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid sigset_t and sigemptyset/sigaddset only
+    // initialise it. Both are async-signal-safe.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+    }
+    // SAFETY: pthread_sigmask is async-signal-safe and only changes this
+    // thread's mask; a null oldset is permitted.
+    if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: getppid has no side effects. Reparenting to init means the
+    // parent died before prctl took effect, so wake the watchdog now.
+    if unsafe { libc::getppid() } == 1 {
+        // SAFETY: raise targets this thread, where SIGTERM is blocked, so
+        // it stays pending until sigwait dequeues it in watchdog mode.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+    }
+    Ok(())
+}
+
+/// Internal entry point: wait for the parent-death signal, then unmount.
+pub fn watchdog(mountpoint: PathBuf) -> i32 {
+    // SAFETY: an all-zero bit pattern is a valid empty sigset_t.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid sigset_t and these calls only initialise it.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+    }
+    // SAFETY: pthread_sigmask only changes this thread's signal mask. SIGTERM
+    // must be blocked so that sigwait receives it instead of ending the process.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    // SAFETY: sigwait blocks until a signal in `set` is pending and stores it in
+    // `signal`; both pointers are valid for the duration of the call.
+    let mut signal = 0;
+    unsafe {
+        libc::sigwait(&set, &mut signal);
+    }
+    for _ in 0..10 {
+        let _ = std::process::Command::new("fusermount3")
+            .arg("-u")
+            .arg(&mountpoint)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if std::fs::remove_dir(&mountpoint).is_ok() || !mountpoint.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    0
+}
