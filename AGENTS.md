@@ -58,6 +58,9 @@ Any documentation that says "secure" or "isolated" must link to this section.
   and `fusermount3` for the filtered project view.
 - On slow disks prefer `cargo check` while iterating and keep `target/` small.
 - Hostile tests run only against throwaway directories with fake secrets.
+- For task worktrees and Cargo target dirs, use `/var/tmp/...`, not `/tmp/...`:
+  bubblewrap mounts a private `/tmp`, which hides the `agentbox-landlock`
+  helper and makes runs fail with setup error 125.
 
 ## 5. Repository layout
 
@@ -68,22 +71,21 @@ crates/
 ```
 
 The hostile suite and `positive.rs` live in `crates/agentbox-cli/tests/`.
-The TUI crate is planned, not present yet.
+The TUI is a subcommand in `agentbox-cli`, not a separate crate.
 
 ## 6. Commands
 
 Run `./scripts/check.sh` before every commit. The `.githooks/pre-commit`
-hook runs the same script when enabled with
-`git config core.hooksPath .githooks`.
+hook runs `./scripts/check-fast.sh` when enabled with
+`git config core.hooksPath .githooks`: formatting, clippy and unit tests only,
+so a flaky FUSE integration test cannot block a commit. `.github/workflows/check.yml`
+runs the full suite on push and pull requests.
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./scripts/check-fast.sh
+./scripts/check.sh
 cargo run -p agentbox-cli -- doctor
 ```
-
-The first three must pass before any commit is considered done.
 
 ## 7. Architecture rules
 
@@ -127,28 +129,15 @@ The first three must pass before any commit is considered done.
 
 ## 9. Testing rules
 
-- Every security feature ships with an escape test that fails without it.
-  Write the failing test first.
-- The hostile suite must cover: `../` traversal, symlink escapes, hard links
-  and `mv` tricks, reading `~/.ssh` and other secrets, writing outside the
-  project, fork bomb, infinite loop, memory bomb, huge file writes,
-  `/proc/*/environ` reads, network access with net off, orphaned background
-  processes, writes to protected paths, and writes to `/mnt/*` under WSL.
-- Positive tests prove normal work still functions: `git`, `python`,
-  `cargo build` inside the project.
-- Run tests against every backend that supports the feature.
-- Tests use a temporary fake `HOME`. They never touch the real home directory
-  or the network.
+Write escape tests first and drive tests through public interfaces. See
+`CODING_STANDARDS.md#testing` for the hostile-suite coverage list and fixture
+rules. Interactive terminal behavior needs a committed PTY test; a disposable
+script outside the repository is evidence, not a regression guard.
 
 ## 10. Code style
 
-- Stable Rust. `thiserror` in core, `anyhow` in binaries.
-- No `unwrap()` or `expect()` outside tests, except for proven invariants with
-  a message explaining why.
-- Use `tracing` for logging. Never `println!` in core.
-- Keep dependencies minimal and justify each new one in the commit message.
-  This is a security tool, so supply chain matters.
-- Document public items. Keep modules small.
+Keep dependencies minimal and document public items. See
+`CODING_STANDARDS.md#style` for the Rust style rules enforced during review.
 
 ## 11. CLI contract
 
@@ -195,6 +184,7 @@ agentbox undo --project <dir>
 
 - `ROADMAP.md`: planned features and priorities.
 - `README.md`: usage, results table, benchmarks, and the full threat model.
+- `CODING_STANDARDS.md`: testing and style rules for reviewers.
 
 ## Agent skills
 
