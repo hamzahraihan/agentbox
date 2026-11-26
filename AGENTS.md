@@ -161,9 +161,9 @@ agentbox undo --project <dir>
 - The child's stdout goes to stdout. agentbox's own messages go to stderr.
 - `--json` emits one JSON event per line with a `version` field. Treat the
   schema as a public API.
-- Exit codes (proposed, finalize during implementation and document in the
-  README): the child's own code is passed through, `124` timeout, `123`
-  resource limit hit, `125` sandbox setup or policy error.
+- Exit codes: the child's own code is passed through, `124` timeout, `123`
+  resource limit or budget hit, `125` sandbox setup or policy error. See the
+  README for the current mapping.
 
 ## 12. Rules for AI agents working in this repo
 
