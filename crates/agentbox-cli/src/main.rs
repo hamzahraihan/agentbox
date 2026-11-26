@@ -111,6 +111,7 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                     }
                     let _ = std::io::stderr().flush();
                 }
+                Event::Denied { .. } => {}
                 Event::Exited { .. } => {}
             }
         }

@@ -105,3 +105,20 @@ fn json_timeout_reports_a_limit_hit_and_a_timed_out_exit() {
         "the exited event must report timed_out"
     );
 }
+
+#[test]
+fn denied_event_is_a_versioned_json_event() {
+    let event = agentbox_core::EventEnvelope::new(agentbox_core::Event::Denied {
+        path: ".env".to_string(),
+        kind: "hidden .env* path".to_string(),
+        policy_change: "allow_dotenv".to_string(),
+    });
+    let value: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&event).expect("serialize")).expect("parse");
+
+    assert_eq!(value["version"].as_i64(), Some(1));
+    assert_eq!(value["type"].as_str(), Some("denied"));
+    assert_eq!(value["path"].as_str(), Some(".env"));
+    assert_eq!(value["kind"].as_str(), Some("hidden .env* path"));
+    assert_eq!(value["policy_change"].as_str(), Some("allow_dotenv"));
+}

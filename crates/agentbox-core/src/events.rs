@@ -30,6 +30,15 @@ pub enum Event {
         /// Human-readable description of the limit.
         kind: String,
     },
+    /// A filtered-view denial the developer may approve for one fresh Run.
+    Denied {
+        /// The attempted path, relative to the project.
+        path: String,
+        /// Machine-readable denial kind.
+        kind: String,
+        /// The Policy key an approval would loosen for one Run.
+        policy_change: String,
+    },
     /// The sandboxed process exited.
     Exited {
         /// Exit code, if the process terminated normally.

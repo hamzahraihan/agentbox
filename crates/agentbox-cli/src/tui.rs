@@ -149,6 +149,7 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                 app.runs
                     .push(format!("exited: {code:?} timed_out={timed_out}"));
             }
+            Some(Event::Denied { .. }) => {}
             None => break,
         }
     }
