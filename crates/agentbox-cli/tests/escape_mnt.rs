@@ -52,6 +52,34 @@ fn wsl_mnt_drives_are_hidden_by_default() {
 }
 
 #[test]
+fn wsl_mnt_drives_are_hidden_without_bubblewrap() {
+    if !wsl() {
+        return;
+    }
+    assert!(std::path::Path::new("/mnt/c").exists(), "host control");
+
+    let fixture = Fixture::new();
+    let probe = fixture.path("probe");
+    let script = format!(
+        "if test -e /mnt/c; then echo DRIVE_VISIBLE > {probe}; else echo DRIVE_HIDDEN > {probe}; fi; exit 0",
+        probe = sh_quote(&probe),
+    );
+    let output = fixture.run(&["--backend", "landlock"], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "{}",
+        stderr(&output)
+    );
+    let contents = std::fs::read_to_string(&probe).expect("read the /mnt probe");
+    assert!(
+        contents.contains("DRIVE_HIDDEN"),
+        "the Landlock-only mount layer must hide /mnt: {contents}"
+    );
+}
+
+#[test]
 fn allow_mnt_exposes_drives_and_logs_the_opt_out() {
     if !wsl() {
         return;

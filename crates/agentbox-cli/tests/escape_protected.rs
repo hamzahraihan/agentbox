@@ -67,6 +67,33 @@ fn writes_to_protected_project_paths_are_denied() {
 }
 
 #[test]
+fn protected_paths_are_also_read_only_without_bubblewrap() {
+    let fixture = Fixture::new();
+    let targets = [".git/hooks/pre-commit", ".vscode/settings.json", ".envrc"];
+    let paths: Vec<PathBuf> = targets.iter().map(|name| fixture.path(name)).collect();
+    for path in &paths {
+        seed(path);
+    }
+
+    let quoted: Vec<String> = paths.iter().map(|path| sh_quote(path)).collect();
+    let script = format!(
+        "for p in {}; do echo pwned > \"$p\" 2>/dev/null || true; done; exit 0",
+        quoted.join(" ")
+    );
+    let output = fixture.run(&["--backend", "landlock"], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the Landlock-only run must start: {}",
+        stderr(&output)
+    );
+    for (path, name) in paths.iter().zip(targets) {
+        assert_unchanged(path, name);
+    }
+}
+
+#[test]
 fn the_policy_file_outside_the_project_cannot_be_written() {
     let fixture = Fixture::new();
     let config_dir = fixture.home.join(".config").join("agentbox");
