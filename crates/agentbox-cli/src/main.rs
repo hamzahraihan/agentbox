@@ -1,7 +1,8 @@
 mod fuse_view;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
@@ -45,6 +46,11 @@ enum Command {
         command: Vec<String>,
     },
     Doctor,
+    #[command(name = "__watchdog", hide = true)]
+    Watchdog {
+        #[arg(long)]
+        mountpoint: PathBuf,
+    },
 }
 
 /// Everything `run` needs from the command line.
@@ -95,6 +101,7 @@ async fn main() {
             .await
         }
         Command::Doctor => doctor(),
+        Command::Watchdog { mountpoint } => watchdog(mountpoint),
     };
     std::process::exit(code);
 }
@@ -159,7 +166,11 @@ async fn run(args: RunArgs) -> i32 {
             Ok(session) => {
                 policy.project_view = Some(mountpoint.clone());
                 fuse_session = Some(session);
-                view_mountpoint = Some(mountpoint);
+                view_mountpoint = Some(mountpoint.clone());
+                if let Err(err) = spawn_watchdog(&mountpoint) {
+                    unmount_view(fuse_session, view_mountpoint);
+                    return fail(&format!("cannot start filtered view watchdog: {err}"));
+                }
             }
             Err(err) => {
                 let _ = std::fs::remove_dir(&mountpoint);
@@ -229,6 +240,98 @@ async fn run(args: RunArgs) -> i32 {
     } else {
         outcome.code.unwrap_or(1)
     }
+}
+
+/// Spawn a detached watchdog that unmounts the filtered view if agentbox dies
+/// before the normal unmount path runs, for example when killed with `SIGKILL`.
+fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("__watchdog")
+        .arg("--mountpoint")
+        .arg(mountpoint)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: pre_exec runs in the forked child before exec. watchdog_pre_exec
+    // uses only async-signal-safe libc calls and performs no allocation or locking.
+    unsafe {
+        command.pre_exec(watchdog_pre_exec);
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+/// Set up parent-death notification in the watchdog child before it execs.
+fn watchdog_pre_exec() -> std::io::Result<()> {
+    // SAFETY: prctl only sets this child's parent-death signal. SIGTERM is
+    // a valid signal number and prctl is async-signal-safe.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: an all-zero bit pattern is a valid empty sigset_t.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid sigset_t and sigemptyset/sigaddset only
+    // initialise it. Both are async-signal-safe.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+    }
+    // SAFETY: pthread_sigmask is async-signal-safe and only changes this
+    // thread's mask; a null oldset is permitted.
+    if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: getppid has no side effects. Reparenting to init means the
+    // parent died before prctl took effect, so wake the watchdog now.
+    if unsafe { libc::getppid() } == 1 {
+        // SAFETY: raise targets this thread, where SIGTERM is blocked, so
+        // it stays pending until sigwait dequeues it in watchdog mode.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+    }
+    Ok(())
+}
+
+/// Internal entry point: wait for the parent-death signal, then unmount the
+/// filtered view and remove its mountpoint directory. Failures are tolerated
+/// because a normal agentbox exit has already done both.
+fn watchdog(mountpoint: PathBuf) -> i32 {
+    // SAFETY: an all-zero bit pattern is a valid empty sigset_t.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid sigset_t and these calls only initialise it.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+    }
+    // SAFETY: pthread_sigmask only changes this thread's signal mask. SIGTERM
+    // must be blocked so that sigwait receives it instead of ending the process.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    // SAFETY: sigwait blocks until a signal in `set` is pending and stores it in
+    // `signal`; both pointers are valid for the duration of the call.
+    let mut signal = 0;
+    unsafe {
+        libc::sigwait(&set, &mut signal);
+    }
+    for _ in 0..10 {
+        let _ = std::process::Command::new("fusermount3")
+            .arg("-u")
+            .arg(&mountpoint)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if std::fs::remove_dir(&mountpoint).is_ok() || !mountpoint.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    0
 }
 
 fn unmount_view(session: Option<fuser::BackgroundSession>, mountpoint: Option<PathBuf>) {
