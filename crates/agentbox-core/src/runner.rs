@@ -2,48 +2,95 @@
 //!
 //! The runner owns the child process lifecycle: it spawns the outermost layer
 //! of the [`RunPlan`], pumps stdout and stderr into [`Event`]s, enforces the
-//! policy timeout, and reports the exit status. Every observation reaches the
-//! caller through the event channel; nothing is printed here.
-//!
-//! When the plan includes [`BackendKind::Bubblewrap`], the child is `bwrap`
-//! and the Landlock helper (if present) is appended to its argv so it runs
-//! after bwrap's mounts complete. When the plan is Landlock only, the child
-//! is the `agentbox-landlock` helper itself, spawned with a cleared
-//! environment.
+//! wall-clock timeout and output/budget limits, and reports the exit status.
+//! Every observation reaches the caller through the event channel; nothing is
+//! printed here.
 
+use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, Notify};
 use tokio::task::JoinHandle;
 
 use crate::backend::{bubblewrap_argv, landlock_argv, BackendKind, RunPlan};
 use crate::error::CoreError;
 use crate::events::Event;
 use crate::landlock;
+use crate::limits::{self, FileSnapshot, Rlimits};
 use crate::policy::Policy;
 
 /// How long to wait for output readers to drain after the child exits.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often budget guards sample the project tree and the process tree.
+const BUDGET_POLL: Duration = Duration::from_millis(200);
 
 /// Result of a sandboxed run.
 #[derive(Debug, Clone, Copy)]
 pub struct RunOutcome {
     /// Exit code of the sandboxed process, if it terminated normally.
     pub code: Option<i32>,
-    /// Whether the run was killed because the policy timeout elapsed.
+    /// Whether the run was killed because the wall-clock timeout elapsed.
     pub timed_out: bool,
+    /// Whether the run was killed because a resource limit or budget was hit.
+    pub limit_hit: bool,
+}
+
+/// Shared state used by output accounting and budget guards.
+struct MonitorState {
+    output_bytes: AtomicU64,
+    output_limit: Option<u64>,
+    limit_kind: Mutex<Option<String>>,
+    notify: Notify,
+}
+
+impl MonitorState {
+    fn new(policy: &Policy) -> Self {
+        Self {
+            output_bytes: AtomicU64::new(0),
+            output_limit: policy.output_size_limit,
+            limit_kind: Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+
+    fn note_output(&self, bytes: usize) {
+        let Some(limit) = self.output_limit else {
+            return;
+        };
+        let total = self
+            .output_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed)
+            .saturating_add(bytes as u64);
+        if total > limit {
+            self.trigger("output size limit");
+        }
+    }
+
+    fn trigger(&self, kind: &str) {
+        let mut guard = self
+            .limit_kind
+            .lock()
+            .expect("limit-kind mutex poisoned by panic");
+        if guard.is_none() {
+            *guard = Some(kind.to_string());
+            self.notify.notify_one();
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.limit_kind
+            .lock()
+            .expect("limit-kind mutex poisoned by panic")
+            .take()
+    }
 }
 
 /// Run *command* under *policy*, applying the layered plan in *plan*, and
 /// reporting to *events*.
-///
-/// Returns [`CoreError::BackendUnavailable`] when no layer in the plan is
-/// available or a required helper is missing, [`CoreError::SpawnFailed`] when
-/// the outer process cannot be started, and [`CoreError::Io`] when waiting on
-/// the child fails. Any layer recorded in `plan.unenforced` is logged as a
-/// warning before the child starts.
 pub async fn run(
     policy: &Policy,
     command: &[String],
@@ -55,6 +102,7 @@ pub async fn run(
     }
 
     let mut child = spawn_layered(policy, command, plan)?;
+    let child_pid = child.id();
 
     emit(
         &events,
@@ -63,19 +111,28 @@ pub async fn run(
         },
     );
 
+    let state = Arc::new(MonitorState::new(policy));
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        readers.push(tokio::spawn(pump(stdout, events.clone(), |text| {
-            Event::Stdout { text }
-        })));
+        readers.push(tokio::spawn(pump(
+            stdout,
+            events.clone(),
+            |text| Event::Stdout { text },
+            state.clone(),
+        )));
     }
     if let Some(stderr) = child.stderr.take() {
-        readers.push(tokio::spawn(pump(stderr, events.clone(), |text| {
-            Event::Stderr { text }
-        })));
+        readers.push(tokio::spawn(pump(
+            stderr,
+            events.clone(),
+            |text| Event::Stderr { text },
+            state.clone(),
+        )));
     }
 
-    // `None` means the child outlived the policy timeout and was killed below.
+    let killer = spawn_killer(child_pid, state.clone());
+    let budget = spawn_budget(&state, policy, child_pid);
+
     let waited: Result<Option<std::process::ExitStatus>, CoreError> = match policy.timeout {
         Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
             Ok(status) => status.map(Some).map_err(CoreError::Io),
@@ -84,24 +141,100 @@ pub async fn run(
         None => child.wait().await.map(Some).map_err(CoreError::Io),
     };
 
+    killer.abort();
+    if let Some(task) = budget {
+        task.abort();
+    }
+
     if matches!(waited, Ok(None)) {
         kill_and_reap(&mut child).await;
     }
 
-    // Drain before returning so no buffered output is dropped or leaked.
     drain(readers).await;
 
-    match waited? {
+    let waited = waited?;
+    if let Some(kind) = state.take() {
+        return Ok(report_limit(&events, &kind));
+    }
+    match waited {
         Some(status) => Ok(finish(status, &events)),
         None => Ok(report_timeout(&events)),
     }
 }
 
-/// Spawn the outermost layer of *plan* and wire its stdout/stderr to pipes.
+/// Spawn a task that kills the sandbox process tree when a limit is triggered.
 ///
-/// Layers are applied outermost first: bubblewrap runs as the child and the
-/// Landlock helper (if any) is nested inside its argv; a Landlock-only plan
-/// spawns the helper directly with a cleared environment plus the allowlist.
+/// Killing by PID avoids borrowing the `Child` while the main task waits on it.
+/// The isolation layers' `--die-with-parent` handling reaps the whole tree.
+fn spawn_killer(pid: Option<u32>, state: Arc<MonitorState>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        state.notify.notified().await;
+        if let Some(pid) = pid {
+            // SAFETY: pid came from Child::id() and kill only sends a signal.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    })
+}
+
+/// Spawn a task that stops the run when a soft budget is exceeded.
+fn spawn_budget(
+    state: &Arc<MonitorState>,
+    policy: &Policy,
+    pid: Option<u32>,
+) -> Option<JoinHandle<()>> {
+    if policy.max_files_changed.is_none()
+        && policy.max_processes_spawned.is_none()
+        && policy.memory_limit.is_none()
+    {
+        return None;
+    }
+    let state = state.clone();
+    let project = policy.project.clone();
+    let files_budget = policy.max_files_changed;
+    let processes_budget = policy.max_processes_spawned;
+    let memory_limit = policy.memory_limit;
+    Some(tokio::spawn(async move {
+        let snapshot = FileSnapshot::capture(&project);
+        let mut tick = tokio::time::interval(BUDGET_POLL);
+        loop {
+            tick.tick().await;
+            if state.limit_kind.lock().map(|g| g.is_some()).unwrap_or(true) {
+                break;
+            }
+            if let Some(pid) = pid {
+                let descendants = limits::descendant_pids(pid);
+                if let Some(max) = processes_budget {
+                    if descendants.len() as u64 > max {
+                        state.trigger("processes spawned budget");
+                        break;
+                    }
+                }
+                if let Some(max) = memory_limit {
+                    let threshold = max * 9 / 10;
+                    let used: u64 = descendants
+                        .iter()
+                        .filter_map(|&pid| limits::vmsize_kb(pid))
+                        .sum::<u64>()
+                        .saturating_mul(1024);
+                    if used > threshold {
+                        state.trigger("memory limit");
+                        break;
+                    }
+                }
+            }
+            if let Some(max) = files_budget {
+                if snapshot.changed_count(&project) as u64 > max {
+                    state.trigger("files changed budget");
+                    break;
+                }
+            }
+        }
+    }))
+}
+
+/// Spawn the outermost layer of *plan* and wire its stdout/stderr to pipes.
 fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<Child, CoreError> {
     if plan.layers.is_empty() {
         return Err(CoreError::BackendUnavailable(
@@ -109,6 +242,7 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
         ));
     }
 
+    let rlimits = Rlimits::from_policy(policy);
     let has_bwrap = plan.layers.contains(&BackendKind::Bubblewrap);
     let has_landlock = plan.layers.contains(&BackendKind::Landlock);
 
@@ -137,12 +271,30 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
+    // SAFETY: pre_exec runs in the forked child before exec. limits::apply
+    // uses only async-signal-safe setrlimit calls and performs no allocation.
+    unsafe {
+        cmd.pre_exec(move || limits::apply(rlimits));
+    }
+
     cmd.spawn().map_err(CoreError::SpawnFailed)
 }
 
-/// Report a normal exit and build the matching outcome.
+/// Report a normal exit, detecting rlimit signals raised by the kernel.
 fn finish(status: std::process::ExitStatus, events: &UnboundedSender<Event>) -> RunOutcome {
     let code = status.code();
+    // A signal-killed inner command is reported by the outer isolation helper
+    // as a normal exit with code 128 + signal, so check both forms. This exits
+    // with the same code a child could choose, but the JSON LimitHit event
+    // disambiguates the two cases for scripts.
+    let kind = match (status.signal(), code) {
+        (Some(libc::SIGXCPU), _) | (_, Some(152)) => Some("CPU limit"),
+        (Some(libc::SIGXFSZ), _) | (_, Some(153)) => Some("file size limit"),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        return report_limit(events, kind);
+    }
     emit(
         events,
         Event::Exited {
@@ -153,6 +305,7 @@ fn finish(status: std::process::ExitStatus, events: &UnboundedSender<Event>) -> 
     RunOutcome {
         code,
         timed_out: false,
+        limit_hit: false,
     }
 }
 
@@ -163,6 +316,28 @@ async fn kill_and_reap(child: &mut Child) {
     }
     if let Err(err) = child.wait().await {
         tracing::debug!(error = %err, "failed to reap timed out process");
+    }
+}
+
+/// Report a resource limit hit and build the matching outcome.
+fn report_limit(events: &UnboundedSender<Event>, kind: &str) -> RunOutcome {
+    emit(
+        events,
+        Event::LimitHit {
+            kind: kind.to_string(),
+        },
+    );
+    emit(
+        events,
+        Event::Exited {
+            code: None,
+            timed_out: false,
+        },
+    );
+    RunOutcome {
+        code: None,
+        timed_out: false,
+        limit_hit: true,
     }
 }
 
@@ -185,13 +360,15 @@ fn report_timeout(events: &UnboundedSender<Event>) -> RunOutcome {
     RunOutcome {
         code: None,
         timed_out: true,
+        limit_hit: false,
     }
 }
 
-/// Read a child pipe line by line and emit each line with a trailing newline.
-async fn pump<R>(reader: R, events: UnboundedSender<Event>, wrap: fn(String) -> Event)
+/// Read a child pipe line by line, emit each line, and account its bytes.
+async fn pump<R, F>(reader: R, events: UnboundedSender<Event>, wrap: F, state: Arc<MonitorState>)
 where
     R: AsyncRead + Unpin,
+    F: Fn(String) -> Event,
 {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
@@ -205,6 +382,7 @@ where
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
+                state.note_output(text.len());
                 if events.send(wrap(text)).is_err() {
                     break;
                 }
