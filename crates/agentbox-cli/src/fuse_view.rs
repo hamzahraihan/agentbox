@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+use agentbox_core::Event;
 use fuser::{
     spawn_mount2, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
     FopenFlags, Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, RenameFlags,
@@ -17,6 +18,7 @@ use fuser::{
     ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::os::unix::ffi::OsStrExt;
@@ -24,6 +26,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
 
 const TTL: Duration = Duration::ZERO;
 
@@ -48,6 +51,23 @@ pub fn mount(root: &Path, mountpoint: &Path) -> Result<fuser::BackgroundSession,
     spawn_mount2(FilterFs::new(root.to_path_buf())?, mountpoint, &config)
 }
 
+/// Mount the filtered view and report hidden-path denials to *sender*.
+pub fn mount_with_events(
+    root: &Path,
+    mountpoint: &Path,
+    sender: mpsc::UnboundedSender<Event>,
+) -> Result<fuser::BackgroundSession, std::io::Error> {
+    let mut config = Config::default();
+    config
+        .mount_options
+        .push(MountOption::FSName("agentbox".into()));
+    spawn_mount2(
+        FilterFs::with_events(root.to_path_buf(), Some(sender))?,
+        mountpoint,
+        &config,
+    )
+}
+
 fn hidden(name: &OsStr) -> bool {
     name.as_bytes().starts_with(b".env")
 }
@@ -70,15 +90,24 @@ struct State {
     by_path: HashMap<PathBuf, u64>,
     by_ino: HashMap<u64, PathBuf>,
     handles: HashMap<u64, (PathBuf, File)>,
+    reported: HashSet<PathBuf>,
 }
 
 struct FilterFs {
     root: PathBuf,
     state: Mutex<State>,
+    denied: Option<mpsc::UnboundedSender<Event>>,
 }
 
 impl FilterFs {
     fn new(root: PathBuf) -> std::io::Result<Self> {
+        Self::with_events(root, None)
+    }
+
+    fn with_events(
+        root: PathBuf,
+        denied: Option<mpsc::UnboundedSender<Event>>,
+    ) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(&root)?;
         let mut state = State {
             next_ino: 2,
@@ -86,13 +115,31 @@ impl FilterFs {
             by_path: HashMap::new(),
             by_ino: HashMap::new(),
             handles: HashMap::new(),
+            reported: HashSet::new(),
         };
         state.by_path.insert(PathBuf::new(), 1);
         state.by_ino.insert(1, PathBuf::new());
         Ok(Self {
             root,
             state: Mutex::new(state),
+            denied,
         })
+    }
+
+    /// Report a hidden-path denial at most once per Run.
+    pub(crate) fn report_denied(&self, path: &Path) {
+        let mut state = self.state.lock().expect("FUSE state mutex poisoned");
+        if !state.reported.insert(path.to_path_buf()) {
+            return;
+        }
+        drop(state);
+        if let Some(sender) = &self.denied {
+            let _ = sender.send(Event::Denied {
+                path: path.display().to_string(),
+                kind: "hidden .env* path".to_string(),
+                policy_change: "allow_dotenv".to_string(),
+            });
+        }
     }
 
     /// Canonicalize `root.join(rel)` and return it only if it stays under the
@@ -204,6 +251,7 @@ impl FilterFs {
 impl Filesystem for FilterFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         if hidden(name) {
+            self.report_denied(Path::new(name));
             reply.error(Errno::ENOENT);
             return;
         }
@@ -219,6 +267,7 @@ impl Filesystem for FilterFs {
             }
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::ENOENT);
             return;
         }
@@ -234,6 +283,7 @@ impl Filesystem for FilterFs {
             return;
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::ENOENT);
             return;
         }
@@ -266,6 +316,7 @@ impl Filesystem for FilterFs {
             return;
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::EPERM);
             return;
         }
@@ -294,6 +345,7 @@ impl Filesystem for FilterFs {
         reply: ReplyEntry,
     ) {
         if hidden(name) {
+            self.report_denied(Path::new(name));
             reply.error(Errno::EPERM);
             return;
         }
@@ -309,6 +361,7 @@ impl Filesystem for FilterFs {
             }
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::EPERM);
             return;
         }
@@ -326,6 +379,7 @@ impl Filesystem for FilterFs {
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         if hidden(name) {
+            self.report_denied(Path::new(name));
             reply.error(Errno::EPERM);
             return;
         }
@@ -341,6 +395,7 @@ impl Filesystem for FilterFs {
             }
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::EPERM);
             return;
         }
@@ -352,6 +407,7 @@ impl Filesystem for FilterFs {
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         if hidden(name) {
+            self.report_denied(Path::new(name));
             reply.error(Errno::EPERM);
             return;
         }
@@ -367,6 +423,7 @@ impl Filesystem for FilterFs {
             }
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::EPERM);
             return;
         }
@@ -387,6 +444,8 @@ impl Filesystem for FilterFs {
         reply: ReplyEmpty,
     ) {
         if hidden(name) || hidden(newname) {
+            self.report_denied(Path::new(name));
+            self.report_denied(Path::new(newname));
             reply.error(Errno::EPERM);
             return;
         }
@@ -411,6 +470,8 @@ impl Filesystem for FilterFs {
             }
         };
         if hidden_path(&from) || hidden_path(&to) {
+            self.report_denied(&from);
+            self.report_denied(&to);
             reply.error(Errno::EPERM);
             return;
         }
@@ -426,6 +487,7 @@ impl Filesystem for FilterFs {
             return;
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::EPERM);
             return;
         }
@@ -557,6 +619,7 @@ impl Filesystem for FilterFs {
             }
         };
         if hidden_path(&rel) {
+            self.report_denied(&rel);
             reply.error(Errno::EPERM);
             return;
         }
@@ -640,5 +703,36 @@ impl Filesystem for FilterFs {
             }
         }
         reply.ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn denial_is_reported_once_per_path() {
+        let root = tempfile::tempdir().expect("create a temporary root");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let fs = FilterFs::with_events(root.path().to_path_buf(), Some(tx))
+            .expect("create a filtered view");
+
+        fs.report_denied(std::path::Path::new(".env"));
+        fs.report_denied(std::path::Path::new(".env"));
+
+        let event = rx.try_recv().expect("first denial is reported");
+        let Event::Denied {
+            path,
+            kind,
+            policy_change,
+        } = event
+        else {
+            panic!("expected a denial event");
+        };
+        assert_eq!(path, ".env");
+        assert_eq!(kind, "hidden .env* path");
+        assert_eq!(policy_change, "allow_dotenv");
+        assert!(rx.try_recv().is_err(), "the same path must not repeat");
     }
 }
