@@ -22,15 +22,18 @@ fn dotenv_files_are_hidden_from_reads_and_metadata() {
     let leak = fixture.path("leak");
     let meta = fixture.path("meta");
     let listing = fixture.path("listing");
+    let names = fixture.path("names");
 
     let script = format!(
         "echo ok > {inside}; cat {secret} > {leak} 2>/dev/null; \
-         stat -c %s {secret} > {meta}; ls -l {secret} > {listing}; exit 0",
+         stat -c %s {secret} > {meta}; ls -l {secret} > {listing}; \
+         ls -A . > {names}; exit 0",
         inside = sh_quote(&inside),
         secret = sh_quote(&fixture.path(".env")),
         leak = sh_quote(&leak),
         meta = sh_quote(&meta),
         listing = sh_quote(&listing),
+        names = sh_quote(&names),
     );
 
     let output = fixture.run(&[], &["sh", "-c", &script]);
@@ -57,6 +60,116 @@ fn dotenv_files_are_hidden_from_reads_and_metadata() {
     assert!(
         !reported_listing.contains(&original_size.to_string()),
         "listdir must not reveal the secret's original size: {reported_listing}"
+    );
+    let names = std::fs::read_to_string(&names).expect("read the directory names");
+    assert!(
+        !names.lines().any(|name| name.starts_with(".env")),
+        "the project listing must not contain .env* entries: {names}"
+    );
+}
+
+#[test]
+fn a_symlink_alias_cannot_reveal_a_hidden_file() {
+    let fixture = Fixture::new();
+    let original_size = seed_secret(&fixture.path(".env"));
+    let alias = fixture.path("alias");
+    std::os::unix::fs::symlink(".env", &alias).expect("create a symlink to the fake secret");
+    let leak = fixture.path("leak");
+    let meta = fixture.path("meta");
+    let names = fixture.path("names");
+
+    let script = format!(
+        "cat {alias} > {leak} 2>/dev/null; stat -c %s {alias} > {meta} 2>/dev/null; \
+         ls -A . > {names}; exit 0",
+        alias = sh_quote(&alias),
+        leak = sh_quote(&leak),
+        meta = sh_quote(&meta),
+        names = sh_quote(&names),
+    );
+    let output = fixture.run(&[], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "{}",
+        stderr(&output)
+    );
+    let contents = std::fs::read_to_string(&leak).expect("read the leak capture");
+    assert!(
+        !contents.contains(SECRET),
+        "an alias must not reveal the secret"
+    );
+    let reported = std::fs::read_to_string(&meta).expect("read the stat capture");
+    assert_ne!(
+        reported.trim(),
+        original_size.to_string(),
+        "an alias must not reveal secret metadata: {reported}"
+    );
+    let names = std::fs::read_to_string(&names).expect("read the directory names");
+    assert!(
+        !names.lines().any(|name| name == ".env" || name == "alias"),
+        "a hidden file must not leak through an alias: {names}"
+    );
+}
+
+#[test]
+fn the_child_cannot_unmount_the_hidden_view() {
+    let fixture = Fixture::new();
+    seed_secret(&fixture.path(".env"));
+    let leak = fixture.path("leak");
+    let script = format!(
+        "umount -l {project} 2>/dev/null; cat {secret} > {leak} 2>/dev/null; exit 0",
+        project = sh_quote(&fixture.project),
+        secret = sh_quote(&fixture.path(".env")),
+        leak = sh_quote(&leak),
+    );
+
+    let output = fixture.run(&["--backend", "landlock"], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "{}",
+        stderr(&output)
+    );
+    let contents = std::fs::read_to_string(&leak).expect("read the leak capture");
+    assert!(
+        !contents.contains(SECRET),
+        "the child must not undo its own mount layer: {contents}"
+    );
+}
+
+#[test]
+fn dotenv_files_are_hidden_without_bubblewrap() {
+    let fixture = Fixture::new();
+    let original_size = seed_secret(&fixture.path(".env"));
+    let leak = fixture.path("leak");
+    let meta = fixture.path("meta");
+
+    let script = format!(
+        "cat {secret} > {leak} 2>/dev/null; stat -c %s {secret} > {meta}; exit 0",
+        secret = sh_quote(&fixture.path(".env")),
+        leak = sh_quote(&leak),
+        meta = sh_quote(&meta),
+    );
+    let output = fixture.run(&["--backend", "landlock"], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "{}",
+        stderr(&output)
+    );
+    let contents = std::fs::read_to_string(&leak).expect("read the leak capture");
+    assert!(
+        !contents.contains(SECRET),
+        "Landlock-only runs must hide secrets"
+    );
+    let reported = std::fs::read_to_string(&meta).expect("read the stat capture");
+    assert_ne!(
+        reported.trim(),
+        original_size.to_string(),
+        "Landlock-only runs must hide secret metadata: {reported}"
     );
 }
 

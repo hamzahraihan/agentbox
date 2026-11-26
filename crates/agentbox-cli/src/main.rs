@@ -1,3 +1,5 @@
+mod fuse_view;
+
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -123,7 +125,7 @@ async fn run(args: RunArgs) -> i32 {
         eprintln!("agentbox: {notice}");
     }
 
-    let policy = match Policy::new(&project, &settings) {
+    let mut policy = match Policy::new(&project, &settings) {
         Ok(policy) => policy,
         Err(err) => return fail(&err.to_string()),
     };
@@ -137,11 +139,34 @@ async fn run(args: RunArgs) -> i32 {
         eprintln!("agentbox: not enforced: {reason}");
     }
     if !plan.layers.contains(&BackendKind::Bubblewrap) {
-        eprintln!(
-            "agentbox: not enforced: protected paths and hidden /mnt or .env* files need bubblewrap"
-        );
+        eprintln!("agentbox: not enforced: private /tmp, PID and network namespaces");
     }
     let _ = std::io::stderr().flush();
+
+    let mut fuse_session = None;
+    let mut view_mountpoint = None;
+    if !settings.allow_dotenv {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let mountpoint =
+            std::env::temp_dir().join(format!("agentbox-view-{}-{nanos}", std::process::id()));
+        if let Err(err) = std::fs::create_dir_all(&mountpoint) {
+            return fail(&format!("cannot create filtered project view: {err}"));
+        }
+        match fuse_view::mount(&policy.project, &mountpoint) {
+            Ok(session) => {
+                policy.project_view = Some(mountpoint.clone());
+                fuse_session = Some(session);
+                view_mountpoint = Some(mountpoint);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir(&mountpoint);
+                return fail(&format!("cannot mount filtered project view: {err}"));
+            }
+        }
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let json = args.json;
@@ -190,16 +215,32 @@ async fn run(args: RunArgs) -> i32 {
             let _ = std::io::stderr().flush();
             drop(tx);
             let _ = consumer.await;
+            unmount_view(fuse_session, view_mountpoint);
             return 125;
         }
     };
     drop(tx);
     let _ = consumer.await;
 
+    unmount_view(fuse_session, view_mountpoint);
+
     if outcome.timed_out {
         124
     } else {
         outcome.code.unwrap_or(1)
+    }
+}
+
+fn unmount_view(session: Option<fuser::BackgroundSession>, mountpoint: Option<PathBuf>) {
+    if let Some(session) = session {
+        if let Err(err) = session.umount_and_join() {
+            eprintln!("agentbox: cannot unmount filtered project view: {err}");
+        }
+    }
+    if let Some(path) = mountpoint {
+        if let Err(err) = std::fs::remove_dir(&path) {
+            eprintln!("agentbox: cannot remove filtered project view: {err}");
+        }
     }
 }
 
