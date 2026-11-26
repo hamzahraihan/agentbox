@@ -29,8 +29,6 @@ pub const DEFAULT_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 /// Built-in soft budget for files changed during a Run.
 pub const DEFAULT_FILES_CHANGED: u64 = 100;
-/// Built-in soft budget for concurrent sandbox processes.
-pub const DEFAULT_PROCESSES_SPAWNED: u64 = 32;
 
 /// Effective values after all policy layers have been applied.
 ///
@@ -184,13 +182,16 @@ pub fn resolve(
         overrides.max_files_changed.or(file.max_files_changed),
         DEFAULT_FILES_CHANGED,
     );
-    let max_processes_spawned = limit(
-        overrides
-            .max_processes_spawned
-            .or(file.max_processes_spawned)
-            .or(process_limit),
-        DEFAULT_PROCESSES_SPAWNED,
-    );
+    // The soft budget follows the hard process cap unless the developer sets
+    // it directly, so asking for unlimited processes stays unlimited. An
+    // explicit `0` on either key means unlimited.
+    let max_processes_spawned = match overrides
+        .max_processes_spawned
+        .or(file.max_processes_spawned)
+    {
+        Some(0) => None,
+        other => other.or(process_limit),
+    };
 
     let best_effort = overrides.best_effort.or(file.best_effort).unwrap_or(false);
     let allow_dotenv = overrides

@@ -121,6 +121,21 @@ fn an_explicit_zero_makes_a_limit_unlimited() {
 }
 
 #[test]
+fn an_unlimited_process_limit_keeps_the_spawn_budget_unlimited() {
+    let fixture = Fixture::new();
+    let output = fixture.run(
+        &["--process-limit", "0"],
+        &["sh", "-c", "for i in $(seq 1 40); do sleep 2 & done; wait"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "explicitly unlimited processes must not tighten the spawned budget: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn a_timeout_still_exits_124() {
     let fixture = Fixture::new();
     let output = fixture.run(&["--timeout", "1"], &["sleep", "30"]);
