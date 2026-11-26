@@ -28,6 +28,9 @@ pub const SETUP_ERROR: i32 = 125;
 /// Exit code the CLI uses for a timeout.
 pub const TIMEOUT_EXIT: i32 = 124;
 
+/// Exit code the CLI uses for a resource limit or budget hit.
+pub const LIMIT_EXIT: i32 = 123;
+
 fn binary_with_helper() -> PathBuf {
     let built = PathBuf::from(env!("CARGO_BIN_EXE_agentbox"));
     built
