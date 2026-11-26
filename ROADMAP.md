@@ -38,8 +38,11 @@ versioned JSON events and `doctor`. Layered bubblewrap plus Landlock with
 fail-closed backend selection and `doctor`'s ABI report (issue #3) is done.
 The TOML Policy file with defaults/config/CLI precedence, protected paths,
 hidden `.env*` files and the WSL `/mnt` guard (issue #4) is done, with hostile
-tests for each. The remaining P0 items are hard resource limits and the full
-hostile suite.
+tests for each. Hard resource limits and budget guards (issue #5) are done:
+default wall, memory, CPU, file-size and output caps, per-run overrides, an
+explicit unlimited request, a distinct 123 exit code, and hostile tests for
+fork bombs, infinite loops, memory bombs and huge files. The remaining P0 item
+is the full hostile suite.
 
 ## P1: Borrowed from Docker Sandboxes (weeks 3 to 5)
 
