@@ -11,9 +11,10 @@ below are demonstrated by the hostile tests in `crates/agentbox-cli/tests/`.
 
 ## Requirements
 
-Linux with bubblewrap installed (`bwrap --version`), a kernel that permits user
-namespaces, and stable Rust to build from source. WSL2 with Ubuntu 24.04 is the
-development target. Windows-native runs are out of scope.
+Linux with bubblewrap installed (`bwrap --version`), `/dev/fuse` and
+`fusermount3`, a kernel that permits user namespaces, and stable Rust to build
+from source. WSL2 with Ubuntu 24.04 is the development target. Windows-native
+runs are out of scope.
 
 ```sh
 cargo build --release -p agentbox-cli
@@ -87,14 +88,19 @@ Stack templates and Presets will sit below the config file when they land
   then `exec`s the command. Landlock alone cannot isolate the network or kill
    a process tree.
 - `.git/hooks`, `.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` are
-  read-only even though the rest of the project is writable. `.env*` entries
-  are mounted over with an unreadable empty file: reads fail, and their original
-  size and timestamps are not visible. Directory entries remain visible.
+  read-only even though the rest of the project is writable. `.env*` entries are
+  hidden by a FUSE passthrough view of the project: open, stat and directory
+  listing all fail for them, while ordinary reads and writes reach the real
+  project folder. A Run refuses to start if the view cannot be mounted.
 - Under WSL, `/mnt/*` is hidden by default so Windows drives are unreachable.
 
-These mount-based protections need bubblewrap. Without its layer, agentbox
-prints them on stderr as not enforced; use `--backend strict` or
-`--backend bubblewrap` to require them. Opting out with `--allow-dotenv` or
+A Landlock-only Run applies the same mount protections through the helper's
+private user/mount namespace, then drops all capabilities so the command cannot
+unmount them. It does not get a writable `/tmp`, or network/PID namespaces;
+`doctor` and the run notices report what is missing. The filtered view needs
+`/dev/fuse` and `fusermount3`; it uses `fuser`'s pure-Rust ABI, not libfuse.
+agentbox unmounts it when the Run ends, but killing agentbox itself with
+`SIGKILL` can leave the mount behind. Opting out with `--allow-dotenv` or
 `--allow-mnt` (or the matching config keys) is always reported on stderr.
 
 Not included yet: hard resource limits, snapshots and undo, Presets, Stack

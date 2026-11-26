@@ -54,7 +54,8 @@ Any documentation that says "secure" or "isolated" must link to this section.
 - Develop on the Linux filesystem (for example `~/projects/agentbox`). Never
   under `/mnt/*`: it is slow, and Landlock and bubblewrap behave differently
   there, which makes tests misleading.
-- Requirements: stable Rust toolchain, `bubblewrap`, `build-essential`.
+- Requirements: stable Rust toolchain, `bubblewrap`, `build-essential`, `/dev/fuse`
+  and `fusermount3` for the filtered project view.
 - On slow disks prefer `cargo check` while iterating and keep `target/` small.
 - Hostile tests run only against throwaway directories with fake secrets.
 
