@@ -1,6 +1,7 @@
 //! Live TUI view of a Run, driven by the same Event channel as `run`.
 
 use std::io::{self, IsTerminal, Write};
+use std::time::Duration;
 
 use crossterm::event::{poll, read, Event as TermEvent, KeyCode, KeyEventKind};
 use crossterm::execute;
@@ -12,8 +13,10 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use ratatui::Terminal;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use agentbox_core::Event;
+use agentbox_core::runner::RunOutcome;
+use agentbox_core::{CoreError, Event};
 
 use crate::display::strip_escapes;
 use crate::setup::{self, RunFlags};
@@ -25,6 +28,60 @@ struct App {
     violations: Vec<String>,
     live: Vec<String>,
     output: String,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    path: String,
+    kind: String,
+    policy_change: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Approve,
+    Decline,
+    Quit,
+    None,
+}
+
+fn confirmation_text(pending: &Pending) -> String {
+    format!(
+        "Denied: {} ({})\nApprove policy change: {}=true for one Run\nWarning: side effects from the denied Run may repeat.\nPress y to approve, any other key to decline.",
+        pending.path, pending.kind, pending.policy_change
+    )
+}
+
+fn decision_for(key: KeyCode, has_pending: bool) -> Decision {
+    if has_pending {
+        if key == KeyCode::Char('y') {
+            Decision::Approve
+        } else {
+            Decision::Decline
+        }
+    } else if matches!(key, KeyCode::Char('q') | KeyCode::Esc) {
+        Decision::Quit
+    } else {
+        Decision::None
+    }
+}
+
+fn kill_current_run() -> Result<(), String> {
+    let me = std::process::id();
+    for pid in agentbox_core::limits::descendant_pids(me) {
+        if pid == me {
+            continue;
+        }
+        // SAFETY: pid came from /proc and is a descendant of this process;
+        // kill only sends a signal and never dereferences memory.
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("cannot kill denied Run process {pid}: {err}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct TerminalGuard;
@@ -75,6 +132,34 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             .block(Block::default().borders(Borders::ALL).title("Output")),
         lower[1],
     );
+
+    if let Some(pending) = &app.pending {
+        let area = frame.area();
+        frame.render_widget(
+            ratatui::widgets::Clear,
+            ratatui::layout::Rect {
+                x: area.x + 2,
+                y: area.y + 2,
+                width: area.width.saturating_sub(4),
+                height: area.height.saturating_sub(4),
+            },
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Allow once?")
+            .border_style(ratatui::style::Style::default().fg(ratatui::style::Color::Yellow));
+        frame.render_widget(
+            Paragraph::new(confirmation_text(pending))
+                .block(block)
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            ratatui::layout::Rect {
+                x: area.x + 2,
+                y: area.y + 2,
+                width: area.width.saturating_sub(4),
+                height: area.height.saturating_sub(4),
+            },
+        );
+    }
 }
 
 /// Start a Run and render its Event stream. `q` or `Esc` quits the view early.
@@ -83,7 +168,10 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         return crate::fail("tui requires a terminal on stdout");
     }
 
-    let prepared = match setup::prepare(flags, command, None) {
+    let restart_flags = flags.clone();
+    let restart_command = command.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+    let prepared = match setup::prepare(flags, command, Some(tx.clone())) {
         Ok(prepared) => prepared,
         Err(err) => return crate::fail(&err),
     };
@@ -111,52 +199,147 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         app.violations.push(kind);
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-    let outcome = tokio::spawn(async move {
+    type RunTask = JoinHandle<Result<RunOutcome, CoreError>>;
+    let mut outcome: Option<RunTask> = Some(tokio::spawn(async move {
         agentbox_core::run(&prepared.policy, &prepared.command, tx, &prepared.plan).await
-    });
+    }));
+    let mut final_code: Option<i32> = None;
 
     loop {
         if let Err(err) = terminal.draw(|frame| draw(frame, &app)) {
             eprintln!("agentbox: cannot draw TUI: {err}");
             return 125;
         }
-        if poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
+
+        if poll(Duration::from_millis(0)).unwrap_or(false) {
             if let Ok(TermEvent::Key(key)) = read() {
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                {
-                    break;
+                if key.kind == KeyEventKind::Press {
+                    match decision_for(key.code, app.pending.is_some()) {
+                        Decision::Quit => break,
+                        Decision::None => {}
+                        Decision::Decline => {
+                            app.pending = None;
+                            app.runs.push("allow once declined".to_string());
+                        }
+                        Decision::Approve => {
+                            app.pending = None;
+                            let mut approved = restart_flags.clone();
+                            approved.allow_dotenv = true;
+                            let (next_tx, next_rx) = mpsc::unbounded_channel::<Event>();
+                            match setup::prepare(
+                                approved,
+                                restart_command.clone(),
+                                Some(next_tx.clone()),
+                            ) {
+                                Ok(next) => {
+                                    app.runs.push(
+                                        "restarted: allow_dotenv=true for one Run".to_string(),
+                                    );
+                                    outcome = Some(tokio::spawn(async move {
+                                        agentbox_core::run(
+                                            &next.policy,
+                                            &next.command,
+                                            next_tx,
+                                            &next.plan,
+                                        )
+                                        .await
+                                    }));
+                                    rx = next_rx;
+                                }
+                                Err(err) => {
+                                    eprintln!("agentbox: cannot restart Run: {err}");
+                                    return 125;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        match rx.recv().await {
-            Some(Event::Started { command }) => {
-                let name = command.first().cloned().unwrap_or_default();
-                app.runs.push(format!("started: {name}"));
-            }
-            Some(Event::Stdout { text }) | Some(Event::Stderr { text }) => {
-                app.output.push_str(&strip_escapes(&text));
-            }
-            Some(Event::LimitHit { kind }) => {
-                app.live.push(kind.clone());
-                app.violations.push(kind.clone());
-                if let Err(err) = violations::append(&kind, &project) {
-                    eprintln!("agentbox: {err}");
+
+        tokio::select! {
+            maybe = rx.recv() => match maybe {
+                Some(Event::Started { command }) => {
+                    let name = command.first().cloned().unwrap_or_default();
+                    app.runs.push(format!("started: {name}"));
                 }
-            }
-            Some(Event::Exited { code, timed_out }) => {
-                app.runs
-                    .push(format!("exited: {code:?} timed_out={timed_out}"));
-            }
-            Some(Event::Denied { .. }) => {}
-            None => break,
+                Some(Event::Stdout { text }) | Some(Event::Stderr { text }) => {
+                    app.output.push_str(&strip_escapes(&text));
+                }
+                Some(Event::LimitHit { kind }) => {
+                    app.live.push(kind.clone());
+                    app.violations.push(kind.clone());
+                    if let Err(err) = violations::append(&kind, &project) {
+                        eprintln!("agentbox: {err}");
+                    }
+                }
+                Some(Event::Denied { path, kind, policy_change }) => {
+                    if let Err(err) = kill_current_run() {
+                        eprintln!("agentbox: {err}");
+                        return 125;
+                    }
+                    if let Some(task) = outcome.take() {
+                        match task.await {
+                            Ok(Ok(result)) => final_code = Some(setup::exit_code(&result)),
+                            Ok(Err(err)) => return crate::fail(&err.to_string()),
+                            Err(err) => return crate::fail(&format!("run task failed: {err}")),
+                        }
+                    }
+                    app.pending = Some(Pending { path, kind, policy_change });
+                }
+                Some(Event::Exited { code, timed_out }) => {
+                    app.runs.push(format!("exited: {code:?} timed_out={timed_out}"));
+                }
+                None => {
+                    if app.pending.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
 
-    match outcome.await {
-        Ok(Ok(result)) => setup::exit_code(&result),
-        Ok(Err(err)) => crate::fail(&err.to_string()),
-        Err(err) => crate::fail(&format!("run task failed: {err}")),
+    if let Some(task) = outcome.take() {
+        match task.await {
+            Ok(Ok(result)) => setup::exit_code(&result),
+            Ok(Err(err)) => crate::fail(&err.to_string()),
+            Err(err) => crate::fail(&format!("run task failed: {err}")),
+        }
+    } else {
+        final_code.unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending() -> Pending {
+        Pending {
+            path: ".env".to_string(),
+            kind: "hidden .env* path".to_string(),
+            policy_change: "allow_dotenv".to_string(),
+        }
+    }
+
+    #[test]
+    fn confirmation_names_the_change_and_the_risk() {
+        let text = confirmation_text(&pending());
+        assert!(text.contains("allow_dotenv=true for one Run"), "{text}");
+        assert!(
+            text.contains("side effects from the denied Run may repeat"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_y_approves_a_pending_denial() {
+        assert_eq!(decision_for(KeyCode::Char('y'), true), Decision::Approve);
+        assert_eq!(decision_for(KeyCode::Esc, true), Decision::Decline);
+        assert_eq!(decision_for(KeyCode::Char('n'), true), Decision::Decline);
+        assert_eq!(decision_for(KeyCode::Char('y'), false), Decision::None);
+        assert_eq!(decision_for(KeyCode::Char('q'), false), Decision::Quit);
     }
 }
