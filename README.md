@@ -33,17 +33,30 @@ agentbox doctor
 |---|---|---|
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--net <on\|off>` | `off` | Network namespace is isolated unless `on` is explicit |
-| `--timeout <seconds>` | none | Kill the run and its whole process tree when the deadline passes |
+| `--timeout <seconds>` | 600 | Kill the run and its whole process tree at the wall-clock deadline |
 | `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
 | `--best-effort` / `--no-best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
 | `--config <path>` | `~/.config/agentbox/config.toml` | Policy file to load; a named missing file is a setup error |
 | `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged |
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
+| `--memory-limit <bytes>` | 2 GiB | Virtual-memory cap (RLIMIT_AS) |
+| `--cpu-limit <seconds>` | 60 | CPU seconds, separate from wall time (RLIMIT_CPU) |
+| `--process-limit <count>` | 64 | Concurrent sandbox processes, observed by the runner |
+| `--file-size-limit <bytes>` | 100 MiB | Per-file cap (RLIMIT_FSIZE) |
+| `--output-size-limit <bytes>` | 10 MiB | Total stdout and stderr cap |
+| `--max-files-changed <count>` | 100 | Soft budget for files changed during the run |
+| `--max-processes-spawned <count>` | 64 | Soft budget for concurrent sandbox processes |
 | `--json` | off | Emit one versioned event per stdout line instead of raw child output |
 
+Any limit or budget can be set to `0` to request "unlimited"; every such
+weakening is reported on stderr. Process limits are observed by the runner
+rather than enforced with RLIMIT_NPROC, which is per user account and would cap
+unrelated runs; a hard per-run process cap needs cgroups v2 and is deferred.
+
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
-stderr. The child's exit code is passed through; `124` means timeout, `125`
-means a setup or policy error such as a missing `bwrap`.
+stderr. The child's exit code is passed through; `123` means a limit or budget
+was hit, `124` means timeout, `125` means a setup or policy error such as a
+missing `bwrap`.
 
 A required layer that cannot be applied is a setup error (exit 125) naming the
 missing protection. Explicitly selecting one layer prints what the other does
@@ -59,11 +72,18 @@ optional; a missing default file means built-in defaults.
 
 ```toml
 net = "off"
-timeout = 60
+timeout = 600
 backend = "strict"
 best_effort = false
 allow_dotenv = false
 allow_mnt = false
+memory_limit = 2147483648
+cpu_limit = 60
+process_limit = 64
+file_size_limit = 104857600
+output_size_limit = 10485760
+max_files_changed = 100
+max_processes_spawned = 64
 ```
 
 Layers apply from weakest to strongest: built-in defaults, then the config
@@ -95,6 +115,10 @@ Stack templates and Presets will sit below the config file when they land
 - Under WSL, `/mnt/*` is hidden by default so Windows drives are unreachable.
 - A project containing a hard link is refused: a hard link inside the project
   can alias a file outside it, so a write through the link would escape.
+- Hard limits are applied to the child before `exec`: 2 GiB of virtual memory,
+  60 CPU seconds, and 100 MiB per file. The runner cuts off total output at
+  10 MiB and stops the run when the files-changed or process budgets are
+  exceeded. Each hit emits a `limit_hit` event and exits 123.
 
 A Landlock-only Run applies the same mount protections through the helper's
 private user/mount namespace, then drops all capabilities so the command cannot
@@ -105,9 +129,8 @@ agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
 agentbox is killed with `SIGKILL`. Opting out with `--allow-dotenv` or
 `--allow-mnt` (or the matching config keys) is always reported on stderr.
 
-Not included yet: hard resource limits, snapshots and undo, Presets, Stack
-templates and the violation log. See [ROADMAP.md](ROADMAP.md) for the order in
-which those land.
+Not included yet: snapshots and undo, Presets, Stack templates and the
+violation log. See [ROADMAP.md](ROADMAP.md) for the order in which those land.
 
 ## JSON events
 
@@ -121,9 +144,11 @@ must reject unknown versions.
 {"version":1,"type":"exited","code":0,"timed_out":false}
 ```
 
-Other event types: `stderr` (`text`) and `limit_hit` (`kind`, `"timeout"` on a
-deadline). On timeout the final `exited` event has `code: null` and
-`timed_out: true`.
+Other event types: `stderr` (`text`) and `limit_hit` (`kind`, for example
+`"timeout"`, `"CPU limit"`, `"file size limit"`, `"memory limit"`,
+`"output size limit"`, `"files changed budget"` or `"processes spawned budget"`).
+On timeout the final `exited` event has `code: null` and `timed_out: true`; on
+other limit hits it has `code: null` and `timed_out: false`.
 
 ## Verification
 
@@ -137,8 +162,9 @@ The tests drive the built binary against throwaway directories with a fake
 `HOME` and a loopback listener; they need no network access or real secrets.
 `tests/escape_write.rs`, `tests/escape_env.rs`, `tests/escape_net.rs`,
 `tests/escape_protected.rs`, `tests/escape_dotenv.rs`, `tests/escape_mnt.rs`,
-`tests/project_root.rs`, `tests/config.rs` and `tests/cleanup.rs` cover the
-denial guarantees; `tests/positive.rs` proves `git`, `python` and `cargo` still
+`tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs`, `tests/escape_fs.rs`
+and `tests/limits.rs` cover the denial guarantees; `tests/positive.rs` proves
+`git`, `python` and `cargo` still
 work inside the project.
 
 [bwrap]: https://github.com/containers/bubblewrap
