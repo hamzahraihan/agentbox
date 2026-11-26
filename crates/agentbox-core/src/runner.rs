@@ -124,7 +124,7 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
         cmd.args(args);
     } else {
         let helper = landlock::helper_path()?;
-        let args = landlock_argv(policy, command)?;
+        let args = landlock_argv(policy, command, !has_bwrap)?;
         cmd = Command::new(&helper);
         cmd.args(args);
         cmd.env_clear();

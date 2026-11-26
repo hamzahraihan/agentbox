@@ -4,7 +4,6 @@
 //! config file) and read by the backend and the runner. It owns the temporary
 //! home directory it creates and removes it on drop.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,14 +40,8 @@ pub struct Policy {
     pub sandbox_home: PathBuf,
     /// Existing project paths that must stay read-only.
     pub protected: Vec<PathBuf>,
-    /// Existing `.env*` files that must be hidden from the child.
-    pub hidden: Vec<PathBuf>,
-    /// Existing `.env*` directories that must be hidden from the child.
-    pub hidden_dirs: Vec<PathBuf>,
-    /// Unreadable empty file mounted over each hidden file.
-    pub hidden_placeholder: PathBuf,
-    /// Unreadable empty directory mounted over each hidden directory.
-    pub hidden_dir_placeholder: PathBuf,
+    /// Filtered project view mounted over the project path, when in use.
+    pub project_view: Option<PathBuf>,
     /// Whether `/mnt` must be hidden from the child under WSL.
     pub hide_mnt: bool,
 }
@@ -112,37 +105,13 @@ impl Policy {
         ));
         std::fs::create_dir_all(&sandbox_home).map_err(CoreError::SandboxHome)?;
 
-        let hidden_placeholder = sandbox_home.join(".agentbox-hidden");
-        std::fs::write(&hidden_placeholder, b"").map_err(CoreError::SandboxHome)?;
-        std::fs::set_permissions(&hidden_placeholder, std::fs::Permissions::from_mode(0o000))
-            .map_err(CoreError::SandboxHome)?;
-        let hidden_dir_placeholder = sandbox_home.join(".agentbox-hidden-dir");
-        std::fs::create_dir_all(&hidden_dir_placeholder).map_err(CoreError::SandboxHome)?;
-        std::fs::set_permissions(
-            &hidden_dir_placeholder,
-            std::fs::Permissions::from_mode(0o000),
-        )
-        .map_err(CoreError::SandboxHome)?;
-
-        let (hidden, hidden_dirs) = if settings.allow_dotenv {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut hidden_files = Vec::new();
-            let mut hidden_directories = Vec::new();
-            collect_hidden(&project, &mut hidden_files, &mut hidden_directories)?;
-            (hidden_files, hidden_directories)
-        };
-
         Ok(Policy {
             project,
             network: settings.network,
             timeout: settings.timeout,
             sandbox_home,
             protected,
-            hidden,
-            hidden_dirs,
-            hidden_placeholder,
-            hidden_dir_placeholder,
+            project_view: None,
             hide_mnt,
         })
     }
@@ -167,37 +136,6 @@ fn user_home() -> Option<PathBuf> {
         return None;
     }
     PathBuf::from(home).canonicalize().ok()
-}
-
-fn collect_hidden(
-    dir: &Path,
-    files: &mut Vec<PathBuf>,
-    dirs: &mut Vec<PathBuf>,
-) -> Result<(), CoreError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|err| CoreError::ProjectRootRefused(format!("cannot list project: {err}")))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let canonical = path.canonicalize().map_err(|err| {
-            CoreError::ProjectRootRefused(format!("cannot canonicalize {name}: {err}"))
-        })?;
-        if name.starts_with(".env") {
-            if kind.is_dir() {
-                dirs.push(canonical);
-            } else {
-                files.push(canonical);
-            }
-            continue;
-        }
-        if kind.is_dir() && name != ".git" {
-            collect_hidden(&path, files, dirs)?;
-        }
-    }
-    Ok(())
 }
 
 fn wsl_detected() -> bool {

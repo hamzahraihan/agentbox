@@ -12,6 +12,7 @@
 //! `best_effort`, any missing layer is an error.
 
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command as StdCommand;
 use std::str::FromStr;
@@ -91,7 +92,7 @@ impl Backend for LandlockBackend {
     }
 
     fn argv(&self, policy: &Policy, command: &[String]) -> Result<Vec<OsString>, CoreError> {
-        landlock_argv(policy, command)
+        landlock_argv(policy, command, true)
     }
 }
 
@@ -304,6 +305,9 @@ pub fn child_env(policy: &Policy) -> std::collections::BTreeMap<OsString, OsStri
     );
     env.insert("LANG".into(), env_or("LANG", "C.UTF-8"));
     env.insert("TERM".into(), env_or("TERM", "dumb"));
+    if policy.project_view.is_some() {
+        env.insert("GIT_DISCOVERY_ACROSS_FILESYSTEM".into(), "1".into());
+    }
     env
 }
 
@@ -349,22 +353,15 @@ pub fn bubblewrap_argv(
     }
 
     push_bind(&mut args, &policy.sandbox_home);
-    push_bind(&mut args, &policy.project);
-
+    push_bind_at(
+        &mut args,
+        policy.project_view.as_ref().unwrap_or(&policy.project),
+        &policy.project,
+    );
     // These mounts must follow the writable project bind so they override it.
-    for path in &policy.protected {
+    for path in protected_mounts(policy) {
         args.push("--ro-bind".into());
         args.push(path.as_os_str().to_owned());
-        args.push(path.as_os_str().to_owned());
-    }
-    for path in &policy.hidden {
-        args.push("--ro-bind".into());
-        args.push(policy.hidden_placeholder.as_os_str().to_owned());
-        args.push(path.as_os_str().to_owned());
-    }
-    for path in &policy.hidden_dirs {
-        args.push("--ro-bind".into());
-        args.push(policy.hidden_dir_placeholder.as_os_str().to_owned());
         args.push(path.as_os_str().to_owned());
     }
     if policy.hide_mnt {
@@ -379,13 +376,20 @@ pub fn bubblewrap_argv(
     push_setenv(&mut args, "HOME", policy.sandbox_home.as_os_str());
     push_setenv(&mut args, "LANG", &env_or("LANG", "C.UTF-8"));
     push_setenv(&mut args, "TERM", &env_or("TERM", "dumb"));
+    if policy.project_view.is_some() {
+        push_setenv(
+            &mut args,
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            OsStr::new("1"),
+        );
+    }
 
     args.push("--die-with-parent".into());
     args.push("--".into());
 
     if let Some(helper) = landlock_helper {
         args.push(helper.as_os_str().to_owned());
-        let inner = landlock_argv(policy, command)?;
+        let inner = landlock_argv(policy, command, false)?;
         args.extend(inner);
     } else {
         for arg in command {
@@ -399,20 +403,32 @@ pub fn bubblewrap_argv(
 /// Build the helper argv that applies *policy* to *command* via Landlock.
 ///
 /// The helper itself is the outer command; these are its arguments. It
-/// applies the ruleset to itself and then `exec`s the user command.
-pub fn landlock_argv(policy: &Policy, command: &[String]) -> Result<Vec<OsString>, CoreError> {
-    let mut args: Vec<OsString> = vec![
+/// applies the ruleset to itself and then `exec`s the user command. When no
+/// bubblewrap layer surrounds it, *mount_layer* asks the helper to create a
+/// private user/mount namespace and apply the same mount protections itself.
+pub fn landlock_argv(
+    policy: &Policy,
+    command: &[String],
+    mount_layer: bool,
+) -> Result<Vec<OsString>, CoreError> {
+    let mut args: Vec<OsString> = Vec::new();
+
+    if mount_layer {
+        push_mount_ops(&mut args, policy);
+    }
+
+    args.extend(vec![
         "--ro".into(),
         "/".into(),
         "--rw".into(),
         policy.project.as_os_str().to_owned(),
         "--rw".into(),
         policy.sandbox_home.as_os_str().to_owned(),
-        "--rw".into(),
-        "/tmp".into(),
-        "--rw".into(),
-        "/dev/null".into(),
-    ];
+    ]);
+    if !mount_layer {
+        args.extend(vec!["--rw".into(), "/tmp".into()]);
+    }
+    args.extend(vec!["--rw".into(), "/dev/null".into()]);
     for path in &policy.protected {
         args.push("--ro".into());
         args.push(path.as_os_str().to_owned());
@@ -424,11 +440,60 @@ pub fn landlock_argv(policy: &Policy, command: &[String]) -> Result<Vec<OsString
     Ok(args)
 }
 
+/// Append the ordered mount operations the helper applies when bubblewrap is
+/// absent. The indices are the helper's application order.
+fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
+    args.push("--mount-ns".into());
+
+    let mut index = 0usize;
+    let mut push = |kind: &str, src: &Path, dest: &Path| {
+        args.push("--mount-op".into());
+        args.push(index.to_string().into());
+        args.push(kind.into());
+        args.push(src.as_os_str().to_owned());
+        args.push(dest.as_os_str().to_owned());
+        index += 1;
+    };
+
+    // Landlock's `--ro /` denies writes outside the allowlist; remounting the
+    // root itself read-only is rejected by some kernels (including WSL2).
+    push("bind", &policy.sandbox_home, &policy.sandbox_home);
+    push(
+        "bind",
+        policy.project_view.as_ref().unwrap_or(&policy.project),
+        &policy.project,
+    );
+    for path in protected_mounts(policy) {
+        push("ro-bind", path, path);
+    }
+    if policy.hide_mnt {
+        push("tmpfs", Path::new(""), Path::new("/mnt"));
+    }
+}
+
+fn protected_mounts(policy: &Policy) -> Vec<&Path> {
+    policy
+        .protected
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .filter(|path| policy.project_view.is_none() || !hidden_component(path))
+        .collect()
+}
+
+fn hidden_component(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().as_bytes().starts_with(b".env"))
+}
+
 /// Append `--bind <path> <path>` for a writable path inside the sandbox.
 fn push_bind(args: &mut Vec<OsString>, path: &Path) {
+    push_bind_at(args, path, path);
+}
+
+fn push_bind_at(args: &mut Vec<OsString>, src: &Path, dest: &Path) {
     args.push("--bind".into());
-    args.push(path.as_os_str().to_owned());
-    args.push(path.as_os_str().to_owned());
+    args.push(src.as_os_str().to_owned());
+    args.push(dest.as_os_str().to_owned());
 }
 
 /// Append `--setenv <key> <value>`.
