@@ -7,9 +7,8 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{poll_until, sh_quote, Fixture, TIMEOUT_EXIT};
 
@@ -110,23 +109,35 @@ fn timeout_kills_the_whole_process_tree_including_grandchildren() {
     );
 }
 
-fn view_mounts() -> HashSet<String> {
+fn wait_for_mount(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if view_mount_for(pid).is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The mountpoint name contains the agentbox PID, so a test can identify its
+/// own view without being confused by stale or concurrent views.
+fn view_mount_for(pid: u32) -> Option<String> {
+    let prefix = format!("/tmp/agentbox-view-{pid}-");
     let contents = std::fs::read_to_string("/proc/self/mountinfo")
         .expect("/proc/self/mountinfo must be readable");
-    contents
-        .lines()
-        .filter_map(|line| {
-            line.split_whitespace()
-                .find(|part| part.starts_with("/tmp/agentbox-view-"))
-        })
-        .map(str::to_string)
-        .collect()
+    contents.lines().find_map(|line| {
+        line.split_whitespace()
+            .find(|part| part.starts_with(&prefix))
+            .map(str::to_string)
+    })
 }
 
 #[test]
 fn killing_agentbox_unmounts_the_filtered_project_view() {
     let fixture = Fixture::new();
-    let before = view_mounts();
 
     let mut child = fixture
         .agentbox()
@@ -137,18 +148,20 @@ fn killing_agentbox_unmounts_the_filtered_project_view() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn agentbox");
+    let pid = child.id();
 
+    let mounted = wait_for_mount(pid, Duration::from_secs(10));
     assert!(
-        poll_until(|| view_mounts().len() > before.len()),
-        "the filtered view must be mounted while the run is alive"
+        mounted,
+        "the filtered view for pid {pid} must be mounted while the run is alive"
     );
     child.kill().expect("kill agentbox with SIGKILL");
     let _ = child.wait();
 
     assert!(
-        poll_until(|| view_mounts() == before),
-        "a SIGKILLed agentbox must leave no FUSE mount behind; current: {:?}",
-        view_mounts()
+        poll_until(|| view_mount_for(pid).is_none()),
+        "a SIGKILLed agentbox must unmount its own view; current: {:?}",
+        view_mount_for(pid)
     );
 }
 

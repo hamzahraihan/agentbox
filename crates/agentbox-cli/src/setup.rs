@@ -128,6 +128,10 @@ pub fn prepare(
             std::env::temp_dir().join(format!("agentbox-view-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&mountpoint)
             .map_err(|err| format!("cannot create filtered project view: {err}"))?;
+        let mut watchdog = spawn_watchdog(&mountpoint).map_err(|err| {
+            let _ = std::fs::remove_dir(&mountpoint);
+            format!("cannot start filtered view watchdog: {err}")
+        })?;
         let mounted = match events {
             Some(sender) => fuse_view::mount_with_events(&policy.project, &mountpoint, sender),
             None => fuse_view::mount(&policy.project, &mountpoint),
@@ -135,16 +139,11 @@ pub fn prepare(
         match mounted {
             Ok(session) => {
                 policy.project_view = Some(mountpoint.clone());
-                if let Err(err) = spawn_watchdog(&mountpoint) {
-                    if let Err(unmount_err) = session.umount_and_join() {
-                        eprintln!("agentbox: cannot unmount filtered project view: {unmount_err}");
-                    }
-                    let _ = std::fs::remove_dir(&mountpoint);
-                    return Err(format!("cannot start filtered view watchdog: {err}"));
-                }
                 view = Some((session, mountpoint));
             }
             Err(err) => {
+                let _ = watchdog.kill();
+                let _ = watchdog.wait();
                 let _ = std::fs::remove_dir(&mountpoint);
                 return Err(format!("cannot mount filtered project view: {err}"));
             }
@@ -169,7 +168,7 @@ pub fn exit_code(outcome: &RunOutcome) -> i32 {
     }
 }
 
-fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<()> {
+fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     let mut command = std::process::Command::new(exe);
     command
@@ -185,8 +184,7 @@ fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<()> {
     unsafe {
         command.pre_exec(watchdog_pre_exec);
     }
-    command.spawn()?;
-    Ok(())
+    command.spawn()
 }
 
 fn watchdog_pre_exec() -> std::io::Result<()> {
@@ -220,6 +218,16 @@ fn watchdog_pre_exec() -> std::io::Result<()> {
     Ok(())
 }
 
+fn mountpoint_is_mounted(mountpoint: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    contents.lines().any(|line| {
+        line.split_whitespace()
+            .any(|part| Path::new(part) == mountpoint)
+    })
+}
+
 /// Internal entry point: wait for the parent-death signal, then unmount.
 pub fn watchdog(mountpoint: PathBuf) -> i32 {
     // SAFETY: an all-zero bit pattern is a valid empty sigset_t.
@@ -240,7 +248,7 @@ pub fn watchdog(mountpoint: PathBuf) -> i32 {
     unsafe {
         libc::sigwait(&set, &mut signal);
     }
-    for _ in 0..10 {
+    for _ in 0..100 {
         let _ = std::process::Command::new("fusermount3")
             .arg("-u")
             .arg(&mountpoint)
@@ -248,10 +256,11 @@ pub fn watchdog(mountpoint: PathBuf) -> i32 {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        if std::fs::remove_dir(&mountpoint).is_ok() || !mountpoint.exists() {
+        if !mountpoint_is_mounted(&mountpoint) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    let _ = std::fs::remove_dir(&mountpoint);
     0
 }
