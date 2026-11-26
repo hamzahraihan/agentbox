@@ -14,6 +14,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod landlock;
+pub mod limits;
 pub mod policy;
 pub mod runner;
 
