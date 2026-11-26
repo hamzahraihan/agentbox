@@ -45,6 +45,20 @@ pub struct Policy {
     pub project_view: Option<PathBuf>,
     /// Whether `/mnt` must be hidden from the child under WSL.
     pub hide_mnt: bool,
+    /// Maximum virtual memory in bytes (RLIMIT_AS).
+    pub memory_limit: Option<u64>,
+    /// Maximum CPU time in seconds (RLIMIT_CPU).
+    pub cpu_limit: Option<u64>,
+    /// Maximum number of processes (RLIMIT_NPROC).
+    pub process_limit: Option<u64>,
+    /// Maximum file size in bytes (RLIMIT_FSIZE).
+    pub file_size_limit: Option<u64>,
+    /// Maximum output size in bytes (enforced by runner).
+    pub output_size_limit: Option<u64>,
+    /// Soft budget for files changed during the run.
+    pub max_files_changed: Option<u64>,
+    /// Soft budget for concurrent sandbox processes.
+    pub max_processes_spawned: Option<u64>,
 }
 
 impl Policy {
@@ -115,6 +129,13 @@ impl Policy {
             protected,
             project_view: None,
             hide_mnt,
+            memory_limit: settings.memory_limit,
+            cpu_limit: settings.cpu_limit,
+            process_limit: settings.process_limit,
+            file_size_limit: settings.file_size_limit,
+            output_size_limit: settings.output_size_limit,
+            max_files_changed: settings.max_files_changed,
+            max_processes_spawned: settings.max_processes_spawned,
         })
     }
 }
