@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -106,6 +107,48 @@ fn timeout_kills_the_whole_process_tree_including_grandchildren() {
         poll_until(|| processes_matching(&token).is_empty()),
         "no process carrying the token may survive the timeout; still alive: {:?}",
         processes_matching(&token)
+    );
+}
+
+fn view_mounts() -> HashSet<String> {
+    let contents = std::fs::read_to_string("/proc/self/mountinfo")
+        .expect("/proc/self/mountinfo must be readable");
+    contents
+        .lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find(|part| part.starts_with("/tmp/agentbox-view-"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn killing_agentbox_unmounts_the_filtered_project_view() {
+    let fixture = Fixture::new();
+    let before = view_mounts();
+
+    let mut child = fixture
+        .agentbox()
+        .args(["run", "--project"])
+        .arg(&fixture.project)
+        .args(["--", "/bin/sleep", "30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentbox");
+
+    assert!(
+        poll_until(|| view_mounts().len() > before.len()),
+        "the filtered view must be mounted while the run is alive"
+    );
+    child.kill().expect("kill agentbox with SIGKILL");
+    let _ = child.wait();
+
+    assert!(
+        poll_until(|| view_mounts() == before),
+        "a SIGKILLed agentbox must leave no FUSE mount behind; current: {:?}",
+        view_mounts()
     );
 }
 
