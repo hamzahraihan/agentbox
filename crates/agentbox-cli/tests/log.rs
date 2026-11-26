@@ -44,3 +44,18 @@ fn a_clean_run_adds_no_violation_record() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).is_empty(), "{}", stdout(&output));
 }
+
+#[test]
+fn tui_is_a_cli_subcommand() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .agentbox()
+        .arg("tui")
+        .arg("--help")
+        .output()
+        .expect("the agentbox binary must run");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("--project"), "{text}");
+    assert!(text.contains("--cpu-limit"), "{text}");
+}

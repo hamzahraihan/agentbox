@@ -1,6 +1,7 @@
 mod display;
 mod fuse_view;
 mod setup;
+mod tui;
 mod violations;
 
 use std::io::Write;
@@ -32,6 +33,12 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    Tui {
+        #[command(flatten)]
+        flags: RunFlags,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     Log {
         #[arg(long)]
         project: Option<PathBuf>,
@@ -52,6 +59,7 @@ async fn main() {
     let code = match cli.command {
         Command::Run { flags, command } => run(flags, command).await,
         Command::Log { project, tail } => log(project, tail),
+        Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
         Command::Watchdog { mountpoint } => setup::watchdog(mountpoint),
     };
@@ -133,7 +141,7 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
 }
 
 /// Report a fatal setup error on stderr and return the setup exit code.
-fn fail(message: &str) -> i32 {
+pub(crate) fn fail(message: &str) -> i32 {
     eprintln!("agentbox: {message}");
     let _ = std::io::stderr().flush();
     125

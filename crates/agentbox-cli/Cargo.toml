@@ -16,9 +16,11 @@ path = "src/bin/agentbox-landlock.rs"
 [dependencies]
 agentbox-core = { path = "../agentbox-core" }
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 fuser = { version = "0.17.0", default-features = false, features = ["abi-7-40"] }
 landlock = "0.4.8"
 libc = "0.2"
+ratatui = "0.29"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 

@@ -155,7 +155,7 @@ The first three must pass before any commit is considered done.
 ```
 agentbox run --project <dir> [flags] -- <command...>
 agentbox doctor            # check kernel, Landlock ABI, bwrap, WSL exposure
-agentbox tui --project <dir>
+agentbox tui --project <dir> [flags] -- <command...>
 agentbox log --project <dir> [--tail]
 agentbox undo --project <dir>
 ```
