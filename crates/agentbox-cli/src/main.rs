@@ -1,4 +1,5 @@
 mod fuse_view;
+mod violations;
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -60,6 +61,12 @@ enum Command {
         json: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    Log {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        tail: bool,
     },
     Doctor,
     #[command(name = "__watchdog", hide = true)]
@@ -137,6 +144,7 @@ async fn main() {
             })
             .await
         }
+        Command::Log { project, tail } => log(project, tail),
         Command::Doctor => doctor(),
         Command::Watchdog { mountpoint } => watchdog(mountpoint),
     };
@@ -225,6 +233,7 @@ async fn run(args: RunArgs) -> i32 {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let json = args.json;
+    let project_for_log = policy.project.clone();
     let consumer = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             if json {
@@ -257,6 +266,9 @@ async fn run(args: RunArgs) -> i32 {
                 Event::LimitHit { kind } => {
                     eprintln!("agentbox: limit hit: {kind}");
                     let _ = std::io::stderr().flush();
+                    if let Err(err) = violations::append(&kind, &project_for_log) {
+                        eprintln!("agentbox: {err}");
+                    }
                 }
                 Event::Exited { .. } => {}
             }
@@ -398,6 +410,34 @@ fn fail(message: &str) -> i32 {
     eprintln!("agentbox: {message}");
     let _ = std::io::stderr().flush();
     125
+}
+
+fn log(project: Option<PathBuf>, tail: bool) -> i32 {
+    let project = project.unwrap_or_else(|| PathBuf::from("."));
+    let project = match project.canonicalize() {
+        Ok(path) => path,
+        Err(err) => return fail(&format!("cannot resolve project path: {err}")),
+    };
+    let records = match violations::read_tail(tail.then_some(20)) {
+        Ok(records) => records,
+        Err(err) => {
+            eprintln!("agentbox: {err}");
+            return 1;
+        }
+    };
+    for value in records {
+        if value.get("project").and_then(|field| field.as_str()) != project.to_str() {
+            continue;
+        }
+        match serde_json::to_string(&value) {
+            Ok(line) => println!("{line}"),
+            Err(err) => {
+                eprintln!("agentbox: cannot format violation: {err}");
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 fn doctor() -> i32 {
