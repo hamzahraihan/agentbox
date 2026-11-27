@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Headless CLI for agentbox"
 license = "MIT"
+autobenches = false
 
 [[bin]]
 name = "agentbox"
@@ -12,6 +13,16 @@ path = "src/main.rs"
 [[bin]]
 name = "agentbox-landlock"
 path = "src/bin/agentbox-landlock.rs"
+
+# Committed benchmark harness. `harness = false` so it uses `std::time::Instant`
+# and drives the real `agentbox` binary; `test = false` so `cargo test` never
+# runs it (benchmarks stay off by default and cannot make CI flaky). Run with
+# `cargo bench -p agentbox-cli`.
+[[bench]]
+name = "run_bench"
+path = "benches/run_bench.rs"
+harness = false
+test = false
 
 [dependencies]
 agentbox-core = { path = "../agentbox-core" }
