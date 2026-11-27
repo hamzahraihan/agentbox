@@ -68,7 +68,14 @@ fn git_head(project: &Path) -> Option<String> {
 
 fn commit_warning(project: &Path, recorded: Option<&str>) -> Option<String> {
     let recorded = recorded?;
-    let current = git_head(project)?;
+    let Some(current) = git_head(project) else {
+        return Some(
+            "commit check unavailable: cannot read the current git HEAD; \
+             cannot confirm whether commits occurred during the Run; \
+             git history was not rewritten"
+                .to_owned(),
+        );
+    };
     (current != recorded)
         .then(|| "commits occurred during the Run; git history was not rewritten".to_owned())
 }
@@ -325,11 +332,13 @@ fn execute(
     validate_project_root(&project)
         .map_err(|err| UndoError::Refused(format!("{}: {err}", project.display())))?;
 
+    let global_root = data_dir::canonical_snapshots_root().map_err(UndoError::Refused)?;
     let retention_root = data_dir::project_snapshots_dir(&project).map_err(UndoError::Refused)?;
-    if retention_root.starts_with(&project) {
+    if global_root.starts_with(&project) || retention_root.starts_with(&project) {
         return Err(UndoError::Refused(format!(
-            "snapshot directory {} resolves inside the project",
-            retention_root.display()
+            "snapshot directory {} resolves inside the project {}",
+            retention_root.display(),
+            project.display()
         )));
     }
     let snapshots = match snapshot::list(&retention_root) {
@@ -342,9 +351,45 @@ fn execute(
         }
         Err(err) => return Err(UndoError::Io(err.to_string())),
     };
+    if snapshots.is_empty()
+        && snapshot::has_run_dirs(&retention_root).map_err(|err| UndoError::Io(err.to_string()))?
+    {
+        return Err(UndoError::Refused(format!(
+            "snapshot metadata under {} is invalid",
+            retention_root.display()
+        )));
+    }
 
     let chosen = select(&snapshots, snapshot.as_deref(), &project)?;
-    let tree = chosen.final_dir.join("tree");
+
+    let final_dir = chosen.final_dir.canonicalize().map_err(|err| {
+        UndoError::Refused(format!(
+            "{}: cannot canonicalize snapshot directory: {err}",
+            chosen.final_dir.display()
+        ))
+    })?;
+    let parent = final_dir.parent().ok_or_else(|| {
+        UndoError::Refused(format!(
+            "snapshot directory {} has no parent directory",
+            final_dir.display()
+        ))
+    })?;
+    if parent != retention_root.as_path() {
+        return Err(UndoError::Refused(format!(
+            "snapshot directory {} is not directly under retention root {}",
+            final_dir.display(),
+            retention_root.display()
+        )));
+    }
+    if chosen.retention_root != retention_root {
+        return Err(UndoError::Refused(format!(
+            "snapshot {} records retention root {}, expected {}",
+            chosen.run_id,
+            chosen.retention_root.display(),
+            retention_root.display()
+        )));
+    }
+    let tree = final_dir.join("tree");
     let mut entries = Vec::new();
     collect_entries(&tree, &tree, &mut entries)?;
     entries.sort_by(|left, right| left.rel.cmp(&right.rel));
