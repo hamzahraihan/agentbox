@@ -123,6 +123,17 @@ impl FromStr for BackendKind {
     }
 }
 
+impl BackendKind {
+    /// Canonical name used in CLI flags, snapshot metadata and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Bubblewrap => "bubblewrap",
+            Self::Landlock => "landlock",
+        }
+    }
+}
+
 /// One layer's status as the planner sees it.
 #[derive(Debug, Clone)]
 pub struct BackendStatus {
