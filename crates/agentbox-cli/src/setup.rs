@@ -11,7 +11,7 @@ use agentbox_core::backend::{plan, BackendKind, RunPlan};
 use agentbox_core::config::{resolve, CliOverrides};
 use agentbox_core::{Event, Policy, RunOutcome, SnapshotRequest};
 
-use crate::data_dir::{self, project_snapshots_dir, run_id, snapshots_root};
+use crate::data_dir::{self, canonical_snapshots_root, project_snapshots_dir, run_id};
 use crate::fuse_view;
 
 /// Flags shared by `run` and `tui`.
@@ -121,7 +121,7 @@ pub fn prepare(
     }
     let _ = std::io::stderr().flush();
 
-    let global_root = snapshots_root()?;
+    let global_root = canonical_snapshots_root()?;
     let retention_root = project_snapshots_dir(&policy.project)?;
     if global_root.starts_with(&policy.project) || retention_root.starts_with(&policy.project) {
         return Err(format!(

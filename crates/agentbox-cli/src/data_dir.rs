@@ -6,18 +6,35 @@
 
 use std::path::{Path, PathBuf};
 
-/// Resolve the snapshot root at `$HOME/.local/share/agentbox/snapshots`.
+use agentbox_core::snapshot::canonicalize_with_missing;
+
+/// Resolve the canonical snapshot root at `$HOME/.local/share/agentbox/snapshots`.
 ///
-/// Returns a clear error when `HOME` is unset or empty.
-pub fn snapshots_root() -> Result<PathBuf, String> {
+/// `HOME` is canonicalized component by component, so a symlink or `..` in it
+/// cannot make the root resolve inside the project. Missing trailing
+/// directories are appended to the nearest existing canonical ancestor.
+///
+/// # Errors
+/// Returns a clear error when `HOME` is unset, empty, relative, or cannot be
+/// resolved. A relative `HOME` is refused because it would resolve against the
+/// process working directory, which is the project during a Run.
+pub fn canonical_snapshots_root() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "HOME is not set; cannot locate the snapshot directory".to_string())?;
-    Ok(PathBuf::from(home)
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err(format!(
+            "HOME must be an absolute path to locate snapshots: {}",
+            home.display()
+        ));
+    }
+    let raw = home
         .join(".local")
         .join("share")
         .join("agentbox")
-        .join("snapshots"))
+        .join("snapshots");
+    canonicalize_with_missing(&raw).map_err(|err| err.to_string())
 }
 
 /// Derive a directory-safe key for a canonical project path.
@@ -71,7 +88,7 @@ pub fn run_id() -> String {
 
 /// Resolve the snapshot directory for a canonical project path.
 pub fn project_snapshots_dir(canonical_project: &Path) -> Result<PathBuf, String> {
-    Ok(snapshots_root()?.join(project_key(canonical_project)))
+    Ok(canonical_snapshots_root()?.join(project_key(canonical_project)))
 }
 
 /// Resolve the directory for one run inside a project's snapshot directory.
