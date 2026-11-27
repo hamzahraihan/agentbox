@@ -61,6 +61,55 @@ pub struct Policy {
     pub max_processes_spawned: Option<u64>,
 }
 
+/// Canonicalize a project path, resolving symlinks.
+///
+/// Returns the canonical path, or [`CoreError::ProjectRootRefused`] when the
+/// path cannot be resolved. Callers must also call [`validate_project_root`]
+/// on the result before using it as a sandbox root.
+pub fn canonicalize_project(path: &Path) -> Result<PathBuf, CoreError> {
+    path.canonicalize().map_err(|err| {
+        CoreError::ProjectRootRefused(format!("cannot canonicalize project path: {err}"))
+    })
+}
+
+/// Refuse project roots that are too broad to sandbox safely.
+///
+/// Checks, in order: the filesystem root `/`, the user's home directory,
+/// ancestors of the user's home directory, and `/home` and `/root`. Each
+/// failure returns [`CoreError::ProjectRootRefused`] with a specific message.
+/// The path is expected to be canonical (see [`canonicalize_project`]).
+pub fn validate_project_root(project: &Path) -> Result<(), CoreError> {
+    if project == Path::new("/") {
+        return Err(CoreError::ProjectRootRefused(
+            "refusing to sandbox the filesystem root (/) as project directory".to_string(),
+        ));
+    }
+
+    if let Some(home) = user_home() {
+        if project == home {
+            return Err(CoreError::ProjectRootRefused(
+                "refusing to sandbox the user home directory as project directory".to_string(),
+            ));
+        }
+        if home.starts_with(project) {
+            return Err(CoreError::ProjectRootRefused(
+                "refusing to sandbox an ancestor of the user home directory".to_string(),
+            ));
+        }
+    }
+
+    for broad_root in [Path::new("/home"), Path::new("/root")] {
+        if project == broad_root {
+            return Err(CoreError::ProjectRootRefused(format!(
+                "refusing to sandbox {} because it contains home directories",
+                broad_root.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 impl Policy {
     /// Build a policy for *project*, canonicalizing the path and creating a
     /// fresh temporary sandbox home under the system temp directory.
@@ -70,37 +119,8 @@ impl Policy {
     /// that home, or to a root that contains home directories. Fails with
     /// [`CoreError::SandboxHome`] when the temporary home cannot be created.
     pub fn new(project: impl AsRef<Path>, settings: &Settings) -> Result<Policy, CoreError> {
-        let project = project.as_ref().canonicalize().map_err(|err| {
-            CoreError::ProjectRootRefused(format!("cannot canonicalize project path: {err}"))
-        })?;
-
-        if project == Path::new("/") {
-            return Err(CoreError::ProjectRootRefused(
-                "refusing to sandbox the filesystem root (/) as project directory".to_string(),
-            ));
-        }
-
-        if let Some(home) = user_home() {
-            if project == home {
-                return Err(CoreError::ProjectRootRefused(
-                    "refusing to sandbox the user home directory as project directory".to_string(),
-                ));
-            }
-            if home.starts_with(&project) {
-                return Err(CoreError::ProjectRootRefused(
-                    "refusing to sandbox an ancestor of the user home directory".to_string(),
-                ));
-            }
-        }
-
-        for broad_root in [Path::new("/home"), Path::new("/root")] {
-            if project == broad_root {
-                return Err(CoreError::ProjectRootRefused(format!(
-                    "refusing to sandbox {} because it contains home directories",
-                    broad_root.display()
-                )));
-            }
-        }
+        let project = canonicalize_project(project.as_ref())?;
+        validate_project_root(&project)?;
 
         let mut protected = Vec::new();
         for relative in PROTECTED_PATHS {
