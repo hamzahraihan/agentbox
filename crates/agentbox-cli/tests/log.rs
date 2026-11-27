@@ -15,6 +15,7 @@ fn log_tail_shows_a_limit_hit_record() {
         .arg("log")
         .arg("--project")
         .arg(&fixture.project)
+        .arg("--violations")
         .arg("--tail")
         .output()
         .expect("the agentbox binary must run");
@@ -38,7 +39,22 @@ fn a_clean_run_adds_no_violation_record() {
         .arg("log")
         .arg("--project")
         .arg(&fixture.project)
+        .arg("--violations")
         .arg("--tail")
+        .output()
+        .expect("the agentbox binary must run");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+}
+
+#[test]
+fn a_project_with_no_snapshots_logs_nothing() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .agentbox()
+        .arg("log")
+        .arg("--project")
+        .arg(&fixture.project)
         .output()
         .expect("the agentbox binary must run");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));

@@ -7,7 +7,7 @@ mod undo;
 mod violations;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
@@ -46,6 +46,8 @@ enum Command {
         project: Option<PathBuf>,
         #[arg(long)]
         tail: bool,
+        #[arg(long)]
+        violations: bool,
     },
     Undo {
         #[arg(long)]
@@ -66,7 +68,11 @@ async fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
         Command::Run { flags, command } => run(flags, command).await,
-        Command::Log { project, tail } => log(project, tail),
+        Command::Log {
+            project,
+            tail,
+            violations,
+        } => log(project, tail, violations),
         Command::Undo { project, snapshot } => undo::run(project, snapshot),
         Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
@@ -158,12 +164,20 @@ pub(crate) fn fail(message: &str) -> i32 {
     125
 }
 
-fn log(project: Option<PathBuf>, tail: bool) -> i32 {
+fn log(project: Option<PathBuf>, tail: bool, violations: bool) -> i32 {
     let project = project.unwrap_or_else(|| PathBuf::from("."));
     let project = match project.canonicalize() {
         Ok(path) => path,
         Err(err) => return fail(&format!("cannot resolve project path: {err}")),
     };
+    if violations {
+        log_violations(&project, tail)
+    } else {
+        log_snapshots(&project, tail)
+    }
+}
+
+fn log_violations(project: &Path, tail: bool) -> i32 {
     let records = match violations::read_tail(tail.then_some(20)) {
         Ok(records) => records,
         Err(err) => {
@@ -179,6 +193,58 @@ fn log(project: Option<PathBuf>, tail: bool) -> i32 {
             Ok(line) => println!("{line}"),
             Err(err) => {
                 eprintln!("agentbox: cannot format violation: {err}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+/// Print one JSON object per snapshot of *project*, newest first.
+fn log_snapshots(project: &Path, tail: bool) -> i32 {
+    let root = match data_dir::project_snapshots_dir(project) {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("agentbox: {err}");
+            return 1;
+        }
+    };
+    match std::fs::metadata(&root) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(err) => {
+            eprintln!(
+                "agentbox: cannot read snapshot directory {}: {err}",
+                root.display()
+            );
+            return 1;
+        }
+    }
+    let mut snapshots = match agentbox_core::snapshot::list(&root) {
+        Ok(snapshots) => snapshots,
+        Err(err) => {
+            eprintln!("agentbox: {err}");
+            return 1;
+        }
+    };
+    snapshots.retain(|meta| meta.project == project.to_string_lossy());
+    // `list` is newest first, so the most recent 20 are the first 20.
+    if tail && snapshots.len() > 20 {
+        snapshots.truncate(20);
+    }
+    for meta in snapshots {
+        let value = serde_json::json!({
+            "kind": "snapshot",
+            "run_id": meta.run_id,
+            "project": meta.project,
+            "started_at": meta.started_at,
+            "head": meta.head,
+            "backend": meta.backend,
+        });
+        match serde_json::to_string(&value) {
+            Ok(line) => println!("{line}"),
+            Err(err) => {
+                eprintln!("agentbox: cannot format snapshot: {err}");
                 return 1;
             }
         }
