@@ -230,14 +230,62 @@ cargo test --workspace
 
 The tests drive the built binary against throwaway directories with a fake
 `HOME` and a loopback listener; they need no network access or real secrets.
-`tests/escape_write.rs`, `tests/escape_env.rs`, `tests/escape_net.rs`,
-`tests/escape_protected.rs`, `tests/escape_dotenv.rs`, `tests/escape_mnt.rs`,
-`tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs`, `tests/escape_fs.rs`
-and `tests/limits.rs` cover the denial guarantees; `tests/positive.rs` proves
-`git`, `python` and `cargo` still
-work inside the project. `tests/undo_happy.rs`, `tests/snapshot_contents.rs`,
-`tests/snapshot_retention.rs`, `tests/undo_git.rs` and
-`tests/snapshot_hostile.rs` cover snapshot capture, retention, undo restore,
-the commit warning and snapshot tamper denial.
+
+- Denial guarantees: `tests/escape_write.rs`, `tests/escape_env.rs`,
+  `tests/escape_net.rs`, `tests/escape_protected.rs`, `tests/escape_dotenv.rs`,
+  `tests/escape_mnt.rs`, `tests/escape_landlock.rs`, `tests/escape_fs.rs`,
+  `tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs` and
+  `tests/fail_closed.rs`.
+- Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
+  `tests/doctor.rs` and `tests/smoke.rs`.
+- Limits and budgets: `tests/limits.rs`.
+- Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
+- TUI and one-Run opt-in: `tests/allow_once.rs` and `tests/allow_once_pty.rs`
+  (the committed PTY test).
+- Normal work still functions: `tests/positive.rs` proves `git`, `python` and
+  `cargo` work inside the project.
+- Snapshots and undo: `tests/undo_happy.rs`, `tests/snapshot_contents.rs`,
+  `tests/snapshot_retention.rs`, `tests/undo_git.rs`, `tests/snapshot_hostile.rs`
+  and `tests/snapshot_fail_closed.rs` cover capture, retention, restore, the
+  commit warning, tamper denial and fail-closed guards.
+
+## Benchmarks
+
+A committed harness measures a few end-to-end operations through the real
+`agentbox` binary. It uses no new dependency: `cargo bench` builds the binary
+and the harness times subprocess runs with `std::time::Instant`.
+
+```sh
+cargo bench -p agentbox-cli
+```
+
+The harness is opt-in. `cargo test` does not run it (the bench target sets
+`test = false`), so it cannot make CI flaky. Each case does one warm-up run,
+then seven measured runs against a throwaway project under `/var/tmp` with a
+fake `HOME`, and prints the min, median, max and an aggregate rate. A run that
+does not exit 0 fails the benchmark, so a broken sandbox is never reported as a
+fast number.
+
+The cases and what dominates each:
+
+- **strict run, empty project** - a full `run` with both isolation layers
+  (bubblewrap and Landlock) and the filtered project view, for a trivial child.
+  Dominated by process spawn, namespace and FUSE setup, snapshot capture and
+  teardown.
+- **landlock run, empty project** - the same run with bubblewrap removed, so
+  the two medians show the cost of the extra layer.
+- **strict run, 64-file tree** - the strict run against a project seeded with
+  64 small files, so the snapshot copy and filtered view of the tree are
+  included. Compare its median with the empty-project case to see the cost of
+  copying the tree; the harness prints both medians but does not compute a
+  delta, since run-to-run spread on a busy machine can exceed it.
+- **json events, 20000 lines** - a child that prints 20000 numbered lines, run
+  with `--json`, so every line becomes a versioned event. The rate is events
+  per second over the whole run, dominated by the child writing lines, agentbox
+  serializing each event and the pipe back to the harness. Every emitted line is
+  parsed and checked for `version: 1`, so the count reflects real events.
+
+Numbers are wall-clock and machine-dependent; treat them as a repeatable
+baseline for spotting regressions, not as pass/fail thresholds.
 
 [bwrap]: https://github.com/containers/bubblewrap
