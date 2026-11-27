@@ -2,8 +2,8 @@
 
 Runs a command in a restricted environment so it can only change the project
 folder it was started in. This release implements the headless Run with layered
-[bubblewrap][bwrap] and Landlock isolation, a Policy file, protected paths and
-the WSL `/mnt` guard (issues #2 to #4).
+[bubblewrap][bwrap] and Landlock isolation, a Policy file, protected paths, the
+WSL `/mnt` guard, snapshots and undo (issues #2 to #4 and #6).
 
 **This is process-level isolation, not a microVM.** Read the
 [threat model](AGENTS.md#3-threat-model) before relying on it. The guarantees
@@ -25,6 +25,8 @@ cargo build --release -p agentbox-cli
 ```sh
 agentbox run --project <dir> -- <command...>
 agentbox doctor
+agentbox log --project <dir> [--tail] [--violations]
+agentbox undo --project <dir> [--snapshot <run-id>|latest]
 ```
 
 `run` flags:
@@ -75,8 +77,12 @@ repeat. Only `y` starts a fresh Run with that opt-out; the config file is never
 changed and the next Run is strict again. Kernel-level EACCES denials from
 bubblewrap or Landlock remain invisible.
 
-`agentbox log --project <dir> [--tail]` prints recorded violations for that
-project; `--tail` shows only the last 20.
+`agentbox log --project <dir> [--tail]` prints one JSON object per line for
+that project's snapshots, newest first. Each object has `kind` (`"snapshot"`),
+`run_id`, `project`, `started_at`, `head` and `backend`; `head` and `backend`
+are null when the run did not record them. `--tail` shows only the newest 20.
+Add `--violations` to print the violation list instead; `--tail` then shows the
+last 20 violations.
 
 ## Policy file and precedence
 
@@ -142,7 +148,45 @@ agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
 agentbox is killed with `SIGKILL`. Opting out with `--allow-dotenv` or
 `--allow-mnt` (or the matching config keys) is always reported on stderr.
 
-Not included yet: snapshots and undo, Presets and Stack templates. See
+## Snapshots and undo
+
+Every `run` captures a snapshot of the project before the child starts. The
+snapshot is a full-tree copy: untracked and ignored files are included, while
+`.git` and `.env*` entries are excluded at every depth. Symlinks are stored as
+links and never followed; empty directories and Unix modes are preserved.
+
+Snapshots live at
+`$HOME/.local/share/agentbox/snapshots/<project-key>/<run-id>/`, outside the
+project. `<project-key>` is the sanitized canonical project basename, a `-`, and
+16 hex digits of a hash of the canonical path. `<run-id>` is a zero-padded Unix
+nanosecond timestamp, a `-`, and the process id, so directory names sort in run
+order. Each run directory holds `tree/` (the copied project) and
+`metadata.toml` (the canonical project path, run id, start time, git HEAD and
+backend). The last ten snapshots per project are kept; older run directories
+are removed after each successful capture
+([ADR 0015](docs/adr/0015-snapshot-storage-and-undo-surface.md)).
+
+If the snapshot cannot be captured, the run fails closed with exit 125 and no
+child is started. A run also refuses to start if the snapshot directory would
+resolve inside the project.
+
+`agentbox undo --project <dir> [--snapshot <run-id>|latest]` restores files
+from a snapshot. Without `--snapshot`, it picks the newest snapshot for the
+project; `--snapshot latest` does the same, and `--snapshot <run-id>` selects
+that run id. Undo restores files only. It records the pre-run git HEAD and
+warns on stderr when commits happened during the run, but never rewrites git
+history. It never restores or removes `.git` or `.env*` entries. Undo exits 0
+on success, 2 when no snapshot matches, 125 when the project root or snapshot
+metadata is refused, and 1 for any I/O or restore failure.
+
+A sandboxed child cannot modify or delete its own snapshots under either the
+`strict` or the `landlock` backend, including through a symlink from the
+project. Read access is not denied in v1, so a child can read snapshot
+contents. `.env*` files are never captured, so they are not exposed through
+this path. This is process-level isolation, not secrecy; see the
+[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+
+Not included yet: Presets and Stack templates. See
 [ROADMAP.md](ROADMAP.md) for the order in which those land.
 
 ## JSON events
@@ -172,7 +216,9 @@ outside the project so a Run cannot rewrite its own history. Each record has
 The log covers observable limit hits only. Bubblewrap and Landlock deny some
 accesses with silent EACCES and emit no event, so the log is not a complete
 feed of denied accesses; tracing those would require machinery outside the v1
-design ([ADR 0009](docs/adr/0009-violation-log-scope.md)).
+design ([ADR 0009](docs/adr/0009-violation-log-scope.md)). Use
+`agentbox log --project <dir> --violations` to read this feed; without
+`--violations`, `log` lists snapshots.
 
 ## Verification
 
@@ -189,6 +235,9 @@ The tests drive the built binary against throwaway directories with a fake
 `tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs`, `tests/escape_fs.rs`
 and `tests/limits.rs` cover the denial guarantees; `tests/positive.rs` proves
 `git`, `python` and `cargo` still
-work inside the project.
+work inside the project. `tests/undo_happy.rs`, `tests/snapshot_contents.rs`,
+`tests/snapshot_retention.rs`, `tests/undo_git.rs` and
+`tests/snapshot_hostile.rs` cover snapshot capture, retention, undo restore,
+the commit warning and snapshot tamper denial.
 
 [bwrap]: https://github.com/containers/bubblewrap

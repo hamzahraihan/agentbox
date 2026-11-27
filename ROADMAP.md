@@ -71,13 +71,16 @@ These are the parts that translate to a lightweight design.
 - Limit: only works for agents and models with a configurable base URL.
   Document that honestly.
 
-### 3. Disposable, resettable sessions (M)
+### 3. Disposable, resettable sessions (done)
 
-- Before a run, snapshot the project (a hidden git ref, or a copy when the
-  project is not a git repo).
-- `agentbox undo` restores the snapshot.
-- Optional overlay mode: the agent works on a copy, you review the diff, then
-  `agentbox apply` merges it back.
+- Before a run, agentbox copies the full project tree into the data directory
+  and keeps the last ten copies per project. The copy includes untracked and
+  ignored files and excludes `.git` and `.env*`.
+- `agentbox undo --project <dir> [--snapshot <run-id>|latest]` restores files
+  from a snapshot. It warns when commits happened during the run and never
+  rewrites git history or touches `.git` and `.env*`.
+- Still planned: overlay mode, where the agent works on a copy, you review the
+  diff, then `agentbox apply` merges it back.
 
 ### 4. Agent presets (S)
 
@@ -131,5 +134,5 @@ These are the parts that translate to a lightweight design.
 | M2 | Landlock backend, limits, protected paths, WSL guard, `doctor` |
 | M3 | Hostile test suite, benchmarks, first release |
 | M4 | Network control + credential proxy |
-| M5 | Undo/apply, presets, templates |
+| M5 | Apply, presets, templates |
 | M6 | Diff review, budget guards, TUI |

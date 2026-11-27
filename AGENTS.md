@@ -44,6 +44,8 @@ Two frontends share one core:
 - Kernel or hypervisor vulnerabilities.
 - Side channels.
 - Anything an agent does legitimately inside the project folder.
+- Reading snapshot contents by a sandboxed child in v1; snapshots are
+  tamper-proof but readable, and `.env*` files are never captured.
 - Data exfiltration when the user explicitly enables network access.
 
 Any documentation that says "secure" or "isolated" must link to this section.
@@ -145,8 +147,8 @@ Keep dependencies minimal and document public items. See
 agentbox run --project <dir> [flags] -- <command...>
 agentbox doctor            # check kernel, Landlock ABI, bwrap, WSL exposure
 agentbox tui --project <dir> [flags] -- <command...>
-agentbox log --project <dir> [--tail]
-agentbox undo --project <dir>
+agentbox log --project <dir> [--tail] [--violations]
+agentbox undo --project <dir> [--snapshot <run-id>|latest]
 ```
 
 - The child's stdout goes to stdout. agentbox's own messages go to stderr.
@@ -155,6 +157,8 @@ agentbox undo --project <dir>
 - Exit codes: the child's own code is passed through, `124` timeout, `123`
   resource limit or budget hit, `125` sandbox setup or policy error. See the
   README for the current mapping.
+- `undo` exit codes: `0` success, `2` no snapshot matched, `125` refused project
+  root or invalid snapshot metadata, `1` I/O or restore failure.
 
 ## 12. Rules for AI agents working in this repo
 
