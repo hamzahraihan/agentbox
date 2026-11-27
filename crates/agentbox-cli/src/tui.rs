@@ -201,7 +201,14 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
 
     type RunTask = JoinHandle<Result<RunOutcome, CoreError>>;
     let mut outcome: Option<RunTask> = Some(tokio::spawn(async move {
-        agentbox_core::run(&prepared.policy, &prepared.command, tx, &prepared.plan).await
+        agentbox_core::run(
+            &prepared.policy,
+            &prepared.command,
+            tx,
+            &prepared.plan,
+            Some(&prepared.snapshot),
+        )
+        .await
     }));
     let mut final_code: Option<i32> = None;
 
@@ -241,6 +248,7 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                             &next.command,
                                             next_tx,
                                             &next.plan,
+                                            Some(&next.snapshot),
                                         )
                                         .await
                                     }));

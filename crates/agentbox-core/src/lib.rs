@@ -17,6 +17,7 @@ pub mod landlock;
 pub mod limits;
 pub mod policy;
 pub mod runner;
+pub mod snapshot;
 
 pub use backend::{
     Backend, BackendKind, BackendStatus, BubblewrapBackend, LandlockBackend, RunPlan,
@@ -24,5 +25,6 @@ pub use backend::{
 pub use config::{resolve, CliOverrides, Settings};
 pub use error::CoreError;
 pub use events::{Event, EventEnvelope};
-pub use policy::{NetworkMode, Policy};
+pub use policy::{canonicalize_project, validate_project_root, NetworkMode, Policy};
 pub use runner::{run, RunOutcome};
+pub use snapshot::{SnapshotMeta, SnapshotRequest};

@@ -9,8 +9,9 @@ use tokio::sync::mpsc;
 
 use agentbox_core::backend::{plan, BackendKind, RunPlan};
 use agentbox_core::config::{resolve, CliOverrides};
-use agentbox_core::{Event, Policy, RunOutcome};
+use agentbox_core::{Event, Policy, RunOutcome, SnapshotRequest};
 
+use crate::data_dir::{self, project_snapshots_dir, run_id, snapshots_root};
 use crate::fuse_view;
 
 /// Flags shared by `run` and `tui`.
@@ -57,6 +58,8 @@ pub struct PreparedRun {
     pub policy: Policy,
     pub plan: RunPlan,
     pub command: Vec<String>,
+    /// Snapshot captured by the runner before the child starts.
+    pub snapshot: SnapshotRequest,
     view: Option<(fuser::BackgroundSession, PathBuf)>,
 }
 
@@ -118,6 +121,31 @@ pub fn prepare(
     }
     let _ = std::io::stderr().flush();
 
+    let global_root = snapshots_root()?;
+    let retention_root = project_snapshots_dir(&policy.project)?;
+    if global_root.starts_with(&policy.project) || retention_root.starts_with(&policy.project) {
+        return Err(format!(
+            "snapshot directory {} resolves inside the project {}; refusing to run",
+            retention_root.display(),
+            policy.project.display()
+        ));
+    }
+    let id = run_id();
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let snapshot = SnapshotRequest {
+        project: policy.project.clone(),
+        final_dir: data_dir::run_dir(&policy.project, &id)?,
+        retention_root,
+        retain: 10,
+        run_id: id,
+        started_at,
+        head: None,
+        backend: None,
+    };
+
     let mut view = None;
     if !settings.allow_dotenv {
         let nanos = std::time::SystemTime::now()
@@ -153,6 +181,7 @@ pub fn prepare(
         policy,
         plan,
         command,
+        snapshot,
         view,
     })
 }

@@ -15,6 +15,9 @@ pub enum CoreError {
     /// The policy config file is missing, invalid or inside the project.
     #[error("policy config error: {0}")]
     Config(String),
+    /// A project snapshot could not be captured or read.
+    #[error("snapshot error: {0}")]
+    Snapshot(String),
     /// The temporary home directory for the sandbox could not be created.
     #[error("failed to create sandbox home: {0}")]
     SandboxHome(#[source] std::io::Error),

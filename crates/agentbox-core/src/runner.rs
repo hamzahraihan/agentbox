@@ -22,6 +22,7 @@ use crate::events::Event;
 use crate::landlock;
 use crate::limits::{self, FileSnapshot, Rlimits};
 use crate::policy::Policy;
+use crate::snapshot::{self, SnapshotRequest};
 
 /// How long to wait for output readers to drain after the child exits.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -90,15 +91,21 @@ impl MonitorState {
 }
 
 /// Run *command* under *policy*, applying the layered plan in *plan*, and
-/// reporting to *events*.
+/// reporting to *events*. When *snapshot* is present, capture it before any
+/// child is spawned; a snapshot failure aborts the Run.
 pub async fn run(
     policy: &Policy,
     command: &[String],
     events: UnboundedSender<Event>,
     plan: &RunPlan,
+    snapshot: Option<&SnapshotRequest>,
 ) -> Result<RunOutcome, CoreError> {
     for detail in &plan.unenforced {
         tracing::warn!(detail = %detail, "running with reduced isolation");
+    }
+
+    if let Some(request) = snapshot {
+        snapshot::take(request)?;
     }
 
     let mut child = spawn_layered(policy, command, plan)?;

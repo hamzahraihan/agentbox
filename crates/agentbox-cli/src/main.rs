@@ -1,7 +1,9 @@
+mod data_dir;
 mod display;
 mod fuse_view;
 mod setup;
 mod tui;
+mod undo;
 mod violations;
 
 use std::io::Write;
@@ -45,6 +47,12 @@ enum Command {
         #[arg(long)]
         tail: bool,
     },
+    Undo {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
     Doctor,
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
@@ -59,6 +67,7 @@ async fn main() {
     let code = match cli.command {
         Command::Run { flags, command } => run(flags, command).await,
         Command::Log { project, tail } => log(project, tail),
+        Command::Undo { project, snapshot } => undo::run(project, snapshot),
         Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
         Command::Watchdog { mountpoint } => setup::watchdog(mountpoint),
@@ -122,6 +131,7 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         &prepared.command,
         tx.clone(),
         &prepared.plan,
+        Some(&prepared.snapshot),
     )
     .await
     {
