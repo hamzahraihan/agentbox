@@ -12,7 +12,7 @@ use std::fmt::Display;
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,38 @@ impl From<&SnapshotRequest> for SnapshotMeta {
     }
 }
 
+/// Canonicalize *path*, resolving symlinks and `..` in every existing
+/// component and appending components that do not exist yet.
+///
+/// A snapshot root may not exist when it is checked, so plain
+/// [`Path::canonicalize`] is not enough: this resolves the longest existing
+/// prefix and keeps the missing tail verbatim. The result can then be compared
+/// with a canonical project root without lexical shortcuts.
+///
+/// # Errors
+/// Returns [`CoreError::Snapshot`] when a component cannot be resolved.
+pub fn canonicalize_with_missing(path: &Path) -> Result<PathBuf, CoreError> {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match resolved.canonicalize() {
+                    Ok(canonical) => resolved = canonical,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(snapshot_err(&resolved, err)),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Capture a snapshot as described by *request*.
 ///
 /// The copy is assembled in a dot-prefixed temporary sibling of `final_dir`
@@ -88,6 +120,19 @@ impl From<&SnapshotRequest> for SnapshotMeta {
 /// Returns [`CoreError::Snapshot`] with a path-bearing message when the
 /// retention root, the copy, the metadata or the final rename fails.
 pub fn take(request: &SnapshotRequest) -> Result<(), CoreError> {
+    let project = request
+        .project
+        .canonicalize()
+        .map_err(|err| snapshot_err(&request.project, err))?;
+    let retention = canonicalize_with_missing(&request.retention_root)?;
+    if retention.starts_with(&project) {
+        return Err(CoreError::Snapshot(format!(
+            "snapshot directory {} resolves inside the project {}; refusing to capture",
+            retention.display(),
+            project.display()
+        )));
+    }
+
     let temp = request.retention_root.join(format!(
         ".snapshot-tmp-{}-{}",
         request.run_id,
@@ -135,6 +180,14 @@ pub fn list(retention_root: &Path) -> Result<Vec<SnapshotMeta>, CoreError> {
         }
     }
     Ok(found)
+}
+
+/// True when *retention_root* holds at least one finished, non-dot run directory.
+///
+/// # Errors
+/// Returns [`CoreError::Snapshot`] when the retention root cannot be read.
+pub fn has_run_dirs(retention_root: &Path) -> Result<bool, CoreError> {
+    Ok(!run_dirs(retention_root)?.is_empty())
 }
 
 /// Assemble the snapshot in *temp* and rename it to its final directory.
