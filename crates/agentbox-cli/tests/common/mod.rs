@@ -141,6 +141,42 @@ pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The backend recorded in the newest snapshot for this fixture's project.
+///
+/// Parses `agentbox log` JSON so a wrong field name or type fails the test.
+pub fn logged_backend(fixture: &Fixture) -> String {
+    let output = fixture
+        .agentbox()
+        .arg("log")
+        .arg("--project")
+        .arg(&fixture.project)
+        .output()
+        .expect("the agentbox binary must run");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected one snapshot log line, got {text:?}"
+    );
+    let value: serde_json::Value = serde_json::from_str(lines[0])
+        .unwrap_or_else(|err| panic!("invalid snapshot log JSON {:?}: {err}", lines[0]));
+    assert_eq!(
+        value.get("kind").and_then(|kind| kind.as_str()),
+        Some("snapshot"),
+        "{value}"
+    );
+    value
+        .get("backend")
+        .and_then(|backend| backend.as_str())
+        .unwrap_or_else(|| panic!("snapshot has no string backend: {value}"))
+        .to_owned()
+}
+
 /// Outside directory under `/var/tmp`, which the sandbox keeps visible but
 /// read-only; the fixture under `/tmp` is hidden by a private tmpfs.
 pub struct VisibleOutsideDir {

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{stderr, stdout, Fixture, LIMIT_EXIT};
+use common::{logged_backend, stderr, stdout, Fixture, LIMIT_EXIT};
 
 #[test]
 fn log_tail_shows_a_limit_hit_record() {
@@ -59,6 +59,23 @@ fn a_project_with_no_snapshots_logs_nothing() {
         .expect("the agentbox binary must run");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+}
+
+#[test]
+fn log_reports_the_backend_selected_for_the_snapshot() {
+    let fixture = Fixture::new();
+    let run = fixture.run(&[], &["true"]);
+    assert_eq!(run.status.code(), Some(0), "{}", stderr(&run));
+
+    let output = fixture
+        .agentbox()
+        .arg("log")
+        .arg("--project")
+        .arg(&fixture.project)
+        .output()
+        .expect("the agentbox binary must run");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(logged_backend(&fixture), "strict");
 }
 
 #[test]

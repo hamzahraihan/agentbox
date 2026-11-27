@@ -121,6 +121,13 @@ pub fn prepare(
     }
     let _ = std::io::stderr().flush();
 
+    let backend_name = match plan.layers.as_slice() {
+        [BackendKind::Bubblewrap, BackendKind::Landlock] => BackendKind::Strict.as_str(),
+        [BackendKind::Bubblewrap] => BackendKind::Bubblewrap.as_str(),
+        [BackendKind::Landlock] => BackendKind::Landlock.as_str(),
+        other => return Err(format!("unexpected backend layer stack: {other:?}")),
+    };
+
     let global_root = canonical_snapshots_root()?;
     let retention_root = project_snapshots_dir(&policy.project)?;
     if global_root.starts_with(&policy.project) || retention_root.starts_with(&policy.project) {
@@ -143,7 +150,7 @@ pub fn prepare(
         run_id: id,
         started_at,
         head: git_head(&policy.project),
-        backend: None,
+        backend: Some(backend_name.to_owned()),
     };
 
     let mut view = None;
