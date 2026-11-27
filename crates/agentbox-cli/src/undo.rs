@@ -51,6 +51,28 @@ fn io_err(path: &Path, err: impl Display) -> UndoError {
     UndoError::Io(format!("{}: {err}", path.display()))
 }
 
+fn git_head(project: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(project)
+        .args(["rev-parse", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8(output.stdout).ok()?;
+    let head = head.trim();
+    (!head.is_empty()).then(|| head.to_owned())
+}
+
+fn commit_warning(project: &Path, recorded: Option<&str>) -> Option<String> {
+    let recorded = recorded?;
+    let current = git_head(project)?;
+    (current != recorded)
+        .then(|| "commits occurred during the Run; git history was not rewritten".to_owned())
+}
+
 /// Kind and Unix mode of one snapshot entry.
 enum Kind {
     /// Directory with the given permission bits.
@@ -291,8 +313,12 @@ fn select<'a>(
     Ok(chosen)
 }
 
-/// Resolve, validate and restore, returning the one-line success summary.
-fn execute(project: Option<PathBuf>, snapshot: Option<String>) -> Result<String, UndoError> {
+/// Resolve, validate and restore, returning the success summary and an
+/// optional commit warning.
+fn execute(
+    project: Option<PathBuf>,
+    snapshot: Option<String>,
+) -> Result<(String, Option<String>), UndoError> {
     let given = project.unwrap_or_else(|| PathBuf::from("."));
     let project = canonicalize_project(&given)
         .map_err(|err| UndoError::Refused(format!("{}: {err}", given.display())))?;
@@ -326,10 +352,14 @@ fn execute(project: Option<PathBuf>, snapshot: Option<String>) -> Result<String,
     restore(&project, &tree, &entries)?;
     prune(&project, &keep_paths(&entries))?;
 
-    Ok(format!(
-        "restored snapshot {} into {}",
-        chosen.run_id,
-        project.display()
+    let warning = commit_warning(&project, chosen.head.as_deref());
+    Ok((
+        format!(
+            "restored snapshot {} into {}",
+            chosen.run_id,
+            project.display()
+        ),
+        warning,
     ))
 }
 
@@ -339,8 +369,11 @@ fn execute(project: Option<PathBuf>, snapshot: Option<String>) -> Result<String,
 /// root or invalid metadata, and 1 for any I/O or restore failure.
 pub fn run(project: Option<PathBuf>, snapshot: Option<String>) -> i32 {
     match execute(project, snapshot) {
-        Ok(summary) => {
+        Ok((summary, warning)) => {
             eprintln!("agentbox: {summary}");
+            if let Some(warning) = warning {
+                eprintln!("agentbox: {warning}");
+            }
             let _ = io::stderr().flush();
             0
         }

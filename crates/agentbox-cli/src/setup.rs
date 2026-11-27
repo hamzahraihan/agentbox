@@ -142,7 +142,7 @@ pub fn prepare(
         retain: 10,
         run_id: id,
         started_at,
-        head: None,
+        head: git_head(&policy.project),
         backend: None,
     };
 
@@ -195,6 +195,21 @@ pub fn exit_code(outcome: &RunOutcome) -> i32 {
     } else {
         outcome.code.unwrap_or(1)
     }
+}
+
+fn git_head(project: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(project)
+        .args(["rev-parse", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8(output.stdout).ok()?;
+    let head = head.trim();
+    (!head.is_empty()).then(|| head.to_owned())
 }
 
 fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<std::process::Child> {
