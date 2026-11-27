@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+// allow: SIZE_OK — shared CLI test harness; task T3 mandates one file for all helpers.
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -69,8 +71,17 @@ impl Fixture {
     /// working directory is the project folder, the way a user starts a run, so
     /// a relative path cannot land in the repository checkout.
     pub fn agentbox(&self) -> Command {
+        self.agentbox_with_home(&self.home)
+    }
+
+    /// A command that runs the agentbox binary with a caller-supplied HOME.
+    ///
+    /// The working directory stays the project folder. Tests that need the
+    /// sandboxed child to see a directory use a HOME under `/var/tmp`, because
+    /// bubblewrap mounts a private `/tmp` that would hide it.
+    pub fn agentbox_with_home(&self, home: &Path) -> Command {
         let mut command = Command::new(binary_with_helper());
-        command.env("HOME", &self.home);
+        command.env("HOME", home);
         command.current_dir(&self.project);
         command
     }
@@ -160,4 +171,197 @@ impl Drop for VisibleOutsideDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// A HOME under `/var/tmp` that the sandboxed child can actually see.
+///
+/// Bubblewrap mounts a private `/tmp`, so a HOME there would make a snapshot
+/// test pass because the directory is missing rather than because the child
+/// was denied writing to it. Cleanup is `Drop`-based so a leaked directory
+/// cannot make later runs nondeterministic.
+pub struct VisibleHome {
+    pub path: PathBuf,
+}
+
+impl VisibleHome {
+    pub fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock must be after the epoch")
+            .as_nanos();
+        let path = PathBuf::from("/var/tmp").join(format!(
+            "agentbox-home-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&path).expect("create the visible HOME directory");
+        Self { path }
+    }
+}
+
+impl Drop for VisibleHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Root of the snapshot store for a HOME.
+pub fn snapshot_root(home: &Path) -> PathBuf {
+    home.join(".local")
+        .join("share")
+        .join("agentbox")
+        .join("snapshots")
+}
+
+/// Every snapshot run directory under `home`, newest run id first.
+///
+/// Dot-prefixed entries are copy-then-rename temporary directories, not
+/// completed runs.
+pub fn snapshot_run_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut runs = Vec::new();
+    let Ok(projects) = std::fs::read_dir(snapshot_root(home)) else {
+        return runs;
+    };
+    for project in projects.flatten() {
+        let Ok(entries) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') || !entry.path().is_dir() {
+                continue;
+            }
+            runs.push(entry.path());
+        }
+    }
+    runs.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        let b_name = b
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        b_name.cmp(&a_name).then_with(|| b.cmp(a))
+    });
+    runs
+}
+
+/// Read a file from a snapshot run directory by path relative to it.
+pub fn read_snapshot_file(run_dir: &Path, rel: &str) -> String {
+    let path = run_dir.join(rel);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// Run git with a fixed test identity so commits never depend on global config.
+fn git(project: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(project)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        stderr(&output)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git output is UTF-8")
+        .trim()
+        .to_owned()
+}
+
+/// Initialise a git repo with one commit and return its HEAD.
+pub fn git_init(project: &Path) -> String {
+    git(project, &["init", "-q"]);
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "init"]);
+    git_head(project)
+}
+
+/// Return the current HEAD commit hash.
+pub fn git_head(project: &Path) -> String {
+    git(project, &["rev-parse", "HEAD"])
+}
+
+/// Stage every change and commit it with a fixed test identity.
+pub fn git_commit(project: &Path, message: &str) {
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", message]);
+}
+
+/// Recursive digest of relative paths, Unix modes and file contents.
+///
+/// Two trees share a digest only when every entry, mode and byte matches, so
+/// it proves a restored subtree is byte-identical.
+pub fn tree_digest(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    fn feed(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = (*hash).wrapping_mul(0x0010_0000_01b3);
+        }
+    }
+
+    fn walk(root: &Path, dir: &Path, entries: &mut Vec<(String, u32, Vec<u8>)>) {
+        let mut children: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+            .flatten()
+            .collect();
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            let child_path = child.path();
+            let rel = child_path
+                .strip_prefix(root)
+                .expect("entry is under the digest root")
+                .to_string_lossy()
+                .into_owned();
+            let meta = std::fs::symlink_metadata(&child_path)
+                .unwrap_or_else(|error| panic!("stat {}: {error}", child_path.display()));
+            let content = if meta.is_file() {
+                std::fs::read(&child_path)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", child_path.display()))
+            } else if meta.file_type().is_symlink() {
+                std::fs::read_link(&child_path)
+                    .unwrap_or_else(|error| panic!("read link {}: {error}", child_path.display()))
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes()
+            } else {
+                Vec::new()
+            };
+            entries.push((rel, meta.mode(), content));
+            if meta.is_dir() {
+                walk(root, &child_path, entries);
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    walk(path, path, &mut entries);
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (rel, mode, content) in entries {
+        feed(&mut hash, rel.as_bytes());
+        feed(&mut hash, &mode.to_le_bytes());
+        feed(&mut hash, &content);
+        feed(&mut hash, &[0]);
+    }
+    format!("{hash:016x}")
+}
+
+/// Assert that a subtree still matches a digest taken earlier.
+pub fn assert_tree_unchanged(path: &Path, digest: &str, label: &str) {
+    let current = tree_digest(path);
+    assert_eq!(
+        current,
+        digest,
+        "{label}: tree at {} changed (expected {digest}, got {current})",
+        path.display()
+    );
 }
