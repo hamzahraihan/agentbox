@@ -34,7 +34,7 @@ agentbox undo --project <dir> [--snapshot <run-id>|latest]
 | Flag | Default | Meaning |
 |---|---|---|
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
-| `--net <on\|off>` | `off` | Network namespace is isolated unless `on` is explicit |
+| `--net <on\|off\|install>` | `off` | Network namespace is isolated by default; `on` gives full host access; `install` allows only fixed package-registry hosts through an enforcing proxy for the whole Run |
 | `--timeout <seconds>` | 600 | Kill the run and its whole process tree at the wall-clock deadline |
 | `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
 | `--best-effort` / `--no-best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
@@ -105,6 +105,9 @@ max_files_changed = 100
 max_processes_spawned = 64
 ```
 
+`net` accepts `off`, `on` or `install`; `install` is fixed for the Run and is
+refused unless bubblewrap can isolate the network.
+
 Layers apply from weakest to strongest: built-in defaults, then the config
 file, then CLI flags. A config path named with `--config` must exist and must be
 outside the project folder, so the sandboxed command cannot edit its own rules.
@@ -115,8 +118,13 @@ Stack templates and Presets will sit below the config file when they land
 
 - A new session plus PID, IPC and UTS namespaces; `--die-with-parent` so the
   kernel tears the namespace down if agentbox dies.
-- Network namespace isolation by default; `--net on` opts out for the whole Run.
-- Empty child environment plus `PATH`, a sandbox-local `HOME`, `LANG` and
+- Network namespace isolation by default; `--net on` opts out for the whole Run
+  and gives the child full host network access.
+- `--net install` keeps the Run on loopback behind an enforcing proxy. An
+  in-sandbox forwarder on `127.0.0.1:3128` relays to a pathname Unix socket in
+  the sandbox `HOME`, and a host-side proxy exports that socket. The proxy
+  allows only fixed npm, PyPI and crates.io hosts and denies arbitrary hosts.
+  It injects no credentials. A Landlock-only Run is refused with exit 125.- Empty child environment plus `PATH`, a sandbox-local `HOME`, `LANG` and
   `TERM`. Inherited API keys are not passed through.
 - Read-only root filesystem with only the canonicalized project folder and the
   sandbox-local `HOME` writable, plus a private `/tmp`.

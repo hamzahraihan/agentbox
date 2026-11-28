@@ -52,14 +52,14 @@ These are the parts that translate to a lightweight design.
 
 ### 1. Network control (M)
 
-- Stage 1: network off by default (network namespace), `--net=on` as an
+- Stage 1 (done): network off by default (network namespace), `--net=on` as an
   explicit opt-in.
-- Stage 2: allowlist. Run a small local filtering proxy outside the sandbox
-  and expose it inside through a Unix socket. With the network namespace on,
-  that socket is the agent's only route out, so ignoring `HTTPS_PROXY` gains
-  nothing.
-- Filter by hostname from the CONNECT request. No TLS interception needed.
-- Optional denylist on top of the allowlist.
+- Install-mode slice (done in #9): fixed registry allowlist enforced by the
+  sole-route proxy. Run a small local filtering proxy outside the sandbox and
+  expose it inside through a Unix socket. With the network namespace on, that
+  socket is the agent's only route out, so ignoring `HTTPS_PROXY` gains nothing.
+  Filter by hostname from the CONNECT request. No TLS interception needed.
+- Remaining: general allow/denylists and credential injection in issue #10.
 
 ### 2. Credential injection (M)
 
@@ -100,7 +100,7 @@ These are the parts that translate to a lightweight design.
 |---|---|---|
 | Diff review (`agentbox diff`) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
 | Budget guards | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
-| Install mode | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, then off | M |
+| Install mode (done in #9) | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, enforced by a minimal registry proxy | M |
 | Learning mode | Records what a program tries to access and suggests a policy | M |
 | Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
 | Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
@@ -133,6 +133,6 @@ These are the parts that translate to a lightweight design.
 | M1 | P0 core, bwrap backend, headless run |
 | M2 | Landlock backend, limits, protected paths, WSL guard, `doctor` |
 | M3 | Hostile test suite, benchmarks, first release |
-| M4 | Network control + credential proxy |
+| M4 | Network modes done; credential proxy (#10) pending |
 | M5 | Apply, presets, templates |
 | M6 | Diff review, budget guards, TUI |

@@ -38,6 +38,7 @@ _Avoid_: staging copy, shadow copy
 
 **Credential proxy**:
 An out-of-sandbox service that supplies real credentials to a run's outbound requests.
+Full hostname allow/denylists and credential injection remain in issue #10; Install mode uses a fixed, minimal registry proxy that carries no credentials.
 _Avoid_: secret broker, token injector
 
 **Preset**:
@@ -57,5 +58,5 @@ A confirmed, one-Run Policy opt-out after an observable denial.
 _Avoid_: permanent exception, silent retry
 
 **Install mode**:
-A named host-allowlist policy for dependency installs.
+A Run-wide network mode that allows only fixed package-registry hosts through an enforcing sole-route proxy; arbitrary hosts are denied.
 _Avoid_: install session
