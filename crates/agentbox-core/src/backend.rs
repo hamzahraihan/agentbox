@@ -13,7 +13,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::str::FromStr;
 
@@ -328,7 +328,7 @@ pub fn child_env(policy: &Policy) -> std::collections::BTreeMap<OsString, OsStri
             env.insert(key.into(), proxy.clone());
         }
     }
-    if policy.project_view.is_some() {
+    if policy.view_is_fuse {
         env.insert("GIT_DISCOVERY_ACROSS_FILESYSTEM".into(), "1".into());
     }
     env
@@ -382,10 +382,10 @@ pub fn bubblewrap_argv(
         &policy.project,
     );
     // These mounts must follow the writable project bind so they override it.
-    for path in protected_mounts(policy) {
+    for (src, dest) in protected_mounts(policy) {
         args.push("--ro-bind".into());
-        args.push(path.as_os_str().to_owned());
-        args.push(path.as_os_str().to_owned());
+        args.push(src.as_os_str().to_owned());
+        args.push(dest.as_os_str().to_owned());
     }
     if policy.hide_mnt {
         args.push("--tmpfs".into());
@@ -399,14 +399,13 @@ pub fn bubblewrap_argv(
     push_setenv(&mut args, "HOME", policy.sandbox_home.as_os_str());
     push_setenv(&mut args, "LANG", &env_or("LANG", "C.UTF-8"));
     push_setenv(&mut args, "TERM", &env_or("TERM", "dumb"));
-    if policy.project_view.is_some() {
+    if policy.view_is_fuse {
         push_setenv(
             &mut args,
             "GIT_DISCOVERY_ACROSS_FILESYSTEM",
             OsStr::new("1"),
         );
     }
-
     if policy.network == NetworkMode::Install {
         let proxy = format!("http://127.0.0.1:{FORWARDER_PORT}");
         for key in [
@@ -499,20 +498,36 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
         policy.project_view.as_ref().unwrap_or(&policy.project),
         &policy.project,
     );
-    for path in protected_mounts(policy) {
-        push("ro-bind", path, path);
+    for (src, dest) in protected_mounts(policy) {
+        push("ro-bind", src, &dest);
     }
     if policy.hide_mnt {
         push("tmpfs", Path::new(""), Path::new("/mnt"));
     }
 }
 
-fn protected_mounts(policy: &Policy) -> Vec<&Path> {
+/// Protected paths as `(source, destination)` pairs for read-only mounts.
+///
+/// Normal runs bind each path onto itself. Overlay runs rebase protected paths
+/// into the work copy, so the source is the work path but the destination must
+/// be the matching path under the project root, where the work tree is mounted.
+fn protected_mounts(policy: &Policy) -> Vec<(&Path, PathBuf)> {
+    let overlay_root = if policy.view_is_fuse {
+        None
+    } else {
+        policy.project_view.as_deref()
+    };
     policy
         .protected
         .iter()
-        .map(std::path::PathBuf::as_path)
         .filter(|path| policy.project_view.is_none() || !hidden_component(path))
+        .map(|path| {
+            let dest = overlay_root
+                .and_then(|root| path.strip_prefix(root).ok())
+                .map(|rel| policy.project.join(rel))
+                .unwrap_or_else(|| path.clone());
+            (path.as_path(), dest)
+        })
         .collect()
 }
 

@@ -19,6 +19,34 @@ const PROTECTED_PATHS: &[&str] = &[
     ".github/workflows",
 ];
 
+/// True when a project-relative path is one of the protected paths or sits
+/// below one of them.
+pub fn is_protected_relative(path: &Path) -> bool {
+    PROTECTED_PATHS
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
+}
+
+/// Reason when a project-relative path is an execute-later file outside the
+/// protected set, or `None` for an ordinary file.
+pub fn is_suspicious_relative(path: &Path) -> Option<&'static str> {
+    if is_protected_relative(path) {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy();
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("sh" | "bash" | "zsh" | "fish") => return Some("shell script"),
+        Some("ps1" | "bat" | "cmd") => return Some("script"),
+        _ => {}
+    }
+    match name.as_ref() {
+        ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".zshrc" | ".zprofile"
+        | ".zshenv" | ".profile" => Some("shell rc file"),
+        ".gitconfig" => Some("git config"),
+        _ => None,
+    }
+}
+
 /// Registry hosts reachable in [`NetworkMode::Install`], fixed for the Run.
 pub const REGISTRY_HOSTS: &[&str] = &[
     "registry.npmjs.org",
@@ -68,6 +96,12 @@ pub struct Policy {
     pub protected: Vec<PathBuf>,
     /// Filtered project view mounted over the project path, when in use.
     pub project_view: Option<PathBuf>,
+    /// Whether [`Policy::project_view`] is a FUSE mount (as opposed to a
+    /// plain overlay work copy). When `true`, the backend sets
+    /// `GIT_DISCOVERY_ACROSS_FILESYSTEM=1` so the child's git tools see the
+    /// full repository through the FUSE view; when `false` the view is a
+    /// plain directory and cross-filesystem discovery is not needed.
+    pub view_is_fuse: bool,
     /// Whether `/mnt` must be hidden from the child under WSL.
     pub hide_mnt: bool,
     /// Maximum virtual memory in bytes (RLIMIT_AS).
@@ -178,6 +212,7 @@ impl Policy {
             sandbox_home,
             protected,
             project_view: None,
+            view_is_fuse: false,
             hide_mnt,
             memory_limit: settings.memory_limit,
             cpu_limit: settings.cpu_limit,

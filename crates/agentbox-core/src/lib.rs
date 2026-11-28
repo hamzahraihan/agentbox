@@ -15,6 +15,7 @@ pub mod error;
 pub mod events;
 pub mod landlock;
 pub mod limits;
+pub mod overlay;
 pub mod policy;
 pub mod registry_proxy;
 pub mod runner;
@@ -26,6 +27,10 @@ pub use backend::{
 pub use config::{resolve, CliOverrides, Settings};
 pub use error::CoreError;
 pub use events::{Event, EventEnvelope};
-pub use policy::{canonicalize_project, validate_project_root, NetworkMode, Policy};
+pub use overlay::{OverlayChange, OverlayChangeKind, OverlayMeta, OverlayOutcome};
+pub use policy::{
+    canonicalize_project, is_protected_relative, is_suspicious_relative, validate_project_root,
+    NetworkMode, Policy,
+};
 pub use runner::{run, RunOutcome};
 pub use snapshot::{SnapshotMeta, SnapshotRequest};

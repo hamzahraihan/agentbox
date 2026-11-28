@@ -18,6 +18,9 @@ pub enum CoreError {
     /// A project snapshot could not be captured or read.
     #[error("snapshot error: {0}")]
     Snapshot(String),
+    /// An overlay could not be created, read, compared or applied.
+    #[error("overlay error: {0}")]
+    Overlay(String),
     /// The temporary home directory for the sandbox could not be created.
     #[error("failed to create sandbox home: {0}")]
     SandboxHome(#[source] std::io::Error),
