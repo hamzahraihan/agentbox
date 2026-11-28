@@ -141,6 +141,16 @@ pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Run `agentbox apply --project <fixture project>` as a subprocess.
+pub fn apply(fixture: &Fixture) -> Output {
+    fixture
+        .agentbox()
+        .args(["apply", "--project"])
+        .arg(&fixture.project)
+        .output()
+        .expect("run apply")
+}
+
 /// The backend recorded in the newest snapshot for this fixture's project.
 ///
 /// Parses `agentbox log` JSON so a wrong field name or type fails the test.
@@ -282,6 +292,52 @@ pub fn snapshot_run_dirs(home: &Path) -> Vec<PathBuf> {
         b_name.cmp(&a_name).then_with(|| b.cmp(a))
     });
     runs
+}
+
+/// The `base` and `work` directories of the newest overlay run under `home`.
+///
+/// Test helper for issue #7: walks the on-disk overlay layout
+/// `$HOME/.local/share/agentbox/overlays/<project-key>/<run-id>/` and picks the
+/// run with the lexicographically greatest run-id name (run ids sort in run
+/// order), instead of importing CLI internals. Panics when no overlay run
+/// exists, so a missing overlay fails the test rather than passing silently.
+pub fn newest_overlay_dirs(home: &Path) -> (PathBuf, PathBuf) {
+    let root = home
+        .join(".local")
+        .join("share")
+        .join("agentbox")
+        .join("overlays");
+    let mut runs: Vec<PathBuf> = Vec::new();
+    if let Ok(projects) = std::fs::read_dir(&root) {
+        for project in projects.flatten() {
+            let Ok(entries) = std::fs::read_dir(project.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') || !entry.path().is_dir() {
+                    continue;
+                }
+                runs.push(entry.path());
+            }
+        }
+    }
+    runs.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        let b_name = b
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        b_name.cmp(&a_name).then_with(|| b.cmp(a))
+    });
+    let run = runs
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no overlay run directory under {}", root.display()));
+    (run.join("base"), run.join("work"))
 }
 
 /// Read a file from a snapshot run directory by path relative to it.
