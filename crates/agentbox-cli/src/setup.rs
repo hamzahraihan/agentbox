@@ -35,6 +35,8 @@ pub struct RunFlags {
     pub allow_dotenv: bool,
     #[arg(long)]
     pub allow_mnt: bool,
+    #[arg(long)]
+    pub overlay: bool,
     #[arg(long, value_name = "BYTES")]
     pub memory_limit: Option<u64>,
     #[arg(long, value_name = "SECONDS")]
@@ -113,12 +115,6 @@ pub fn prepare(
     }
     let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
     let plan = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
-    for reason in &plan.unenforced {
-        eprintln!("agentbox: not enforced: {reason}");
-    }
-    if !plan.layers.contains(&BackendKind::Bubblewrap) {
-        eprintln!("agentbox: not enforced: private /tmp, PID and network namespaces");
-    }
     if settings.network == NetworkMode::Install && !plan.layers.contains(&BackendKind::Bubblewrap) {
         return Err(
             "--net install requires the bubblewrap network namespace; landlock alone cannot isolate the network"
@@ -159,14 +155,41 @@ pub fn prepare(
         final_dir: data_dir::run_dir(&policy.project, &id)?,
         retention_root,
         retain: 10,
-        run_id: id,
+        run_id: id.clone(),
         started_at,
         head: git_head(&policy.project),
         backend: Some(backend_name.to_owned()),
     };
 
+    if flags.overlay {
+        let run_dir = data_dir::overlay_run_dir(&policy.project, &id)?;
+        agentbox_core::overlay::create(
+            &policy.project,
+            &run_dir,
+            &id,
+            snapshot.head.clone(),
+            Some(backend_name.to_owned()),
+        )
+        .map_err(|err| err.to_string())?;
+        let work = run_dir.join("work");
+        let mut rebased = Vec::with_capacity(policy.protected.len());
+        for path in &policy.protected {
+            let rel = path.strip_prefix(&policy.project).map_err(|_| {
+                format!(
+                    "protected path {} resolves outside the project {}; refusing overlay run",
+                    path.display(),
+                    policy.project.display()
+                )
+            })?;
+            rebased.push(work.join(rel));
+        }
+        policy.protected = rebased;
+        policy.project_view = Some(work);
+        eprintln!("agentbox: overlay: running against a copy {id}; .env* files are excluded");
+    }
+
     let mut view = None;
-    if !settings.allow_dotenv {
+    if !settings.allow_dotenv && !flags.overlay {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
@@ -186,6 +209,7 @@ pub fn prepare(
         match mounted {
             Ok(session) => {
                 policy.project_view = Some(mountpoint.clone());
+                policy.view_is_fuse = true;
                 view = Some((session, mountpoint));
             }
             Err(err) => {
