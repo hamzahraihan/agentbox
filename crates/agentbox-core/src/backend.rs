@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use crate::error::CoreError;
 use crate::landlock;
-use crate::policy::{NetworkMode, Policy};
+use crate::policy::{NetworkMode, Policy, FORWARDER_PORT};
 
 /// An isolation mechanism that can run a command under a [`Policy`].
 pub trait Backend: Send + Sync {
@@ -316,6 +316,18 @@ pub fn child_env(policy: &Policy) -> std::collections::BTreeMap<OsString, OsStri
     );
     env.insert("LANG".into(), env_or("LANG", "C.UTF-8"));
     env.insert("TERM".into(), env_or("TERM", "dumb"));
+    if policy.network == NetworkMode::Install {
+        let proxy = OsString::from(format!("http://127.0.0.1:{FORWARDER_PORT}"));
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+        ] {
+            env.insert(key.into(), proxy.clone());
+        }
+    }
     if policy.project_view.is_some() {
         env.insert("GIT_DISCOVERY_ACROSS_FILESYSTEM".into(), "1".into());
     }
@@ -344,7 +356,7 @@ pub fn bubblewrap_argv(
         args.push(flag.into());
     }
 
-    if policy.network == NetworkMode::Off {
+    if policy.network != NetworkMode::On {
         args.push("--unshare-net".into());
     }
 
@@ -393,6 +405,19 @@ pub fn bubblewrap_argv(
             "GIT_DISCOVERY_ACROSS_FILESYSTEM",
             OsStr::new("1"),
         );
+    }
+
+    if policy.network == NetworkMode::Install {
+        let proxy = format!("http://127.0.0.1:{FORWARDER_PORT}");
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+        ] {
+            push_setenv(&mut args, key, OsStr::new(&proxy));
+        }
     }
 
     args.push("--die-with-parent".into());

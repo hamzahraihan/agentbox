@@ -145,7 +145,8 @@ pub fn resolve(
     {
         "off" => NetworkMode::Off,
         "on" => NetworkMode::On,
-        other => return Err(invalid("net", other, "on or off")),
+        "install" => NetworkMode::Install,
+        other => return Err(invalid("net", other, "off, on or install")),
     };
 
     let backend_text = overrides
@@ -201,6 +202,12 @@ pub fn resolve(
     let allow_mnt = overrides.allow_mnt.or(file.allow_mnt).unwrap_or(false);
 
     let mut notices = Vec::new();
+    if network == NetworkMode::Install {
+        notices.push(
+            "network is restricted to package registries through the install proxy for this whole Run"
+                .to_string(),
+        );
+    }
     if allow_dotenv {
         notices.push("policy opt-out: .env* files are visible".to_string());
     }
@@ -367,5 +374,38 @@ mod tests {
 
         assert!(settings.process_limit.is_none());
         assert!(settings.max_processes_spawned.is_none());
+    }
+
+    #[test]
+    fn net_install_resolves_to_install_mode() {
+        let root = TempRoot::new();
+        let project = root.project();
+        let config = root.config();
+        let overrides = CliOverrides {
+            net: Some("install".to_string()),
+            ..CliOverrides::default()
+        };
+        let (settings, _) = resolve(&project, Some(&config), &overrides)
+            .expect("an explicit policy file must load");
+
+        assert_eq!(settings.network, NetworkMode::Install);
+    }
+
+    #[test]
+    fn invalid_net_value_lists_all_modes() {
+        let root = TempRoot::new();
+        let project = root.project();
+        let config = root.config();
+        let overrides = CliOverrides {
+            net: Some("sometimes".to_string()),
+            ..CliOverrides::default()
+        };
+        let err = resolve(&project, Some(&config), &overrides)
+            .expect_err("an unknown net mode must be refused");
+
+        assert!(
+            err.to_string().contains("off, on or install"),
+            "the error must list every accepted mode: {err}"
+        );
     }
 }

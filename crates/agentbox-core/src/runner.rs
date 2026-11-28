@@ -21,7 +21,7 @@ use crate::error::CoreError;
 use crate::events::Event;
 use crate::landlock;
 use crate::limits::{self, FileSnapshot, Rlimits};
-use crate::policy::Policy;
+use crate::policy::{proxy_socket, NetworkMode, Policy, FORWARDER_PORT};
 use crate::snapshot::{self, SnapshotRequest};
 
 /// How long to wait for output readers to drain after the child exits.
@@ -107,6 +107,14 @@ pub async fn run(
     if let Some(request) = snapshot {
         snapshot::take(request)?;
     }
+
+    // Install mode needs the host-side proxy listening before the child starts.
+    // The guard aborts the accept task and unlinks the socket on every exit path.
+    let _proxy_guard = if policy.network == NetworkMode::Install {
+        Some(crate::registry_proxy::start(policy)?)
+    } else {
+        None
+    };
 
     let mut child = spawn_layered(policy, command, plan)?;
     let child_pid = child.id();
@@ -253,6 +261,38 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
     let has_bwrap = plan.layers.contains(&BackendKind::Bubblewrap);
     let has_landlock = plan.layers.contains(&BackendKind::Landlock);
 
+    let command = if policy.network == NetworkMode::Install {
+        let exe = std::env::current_exe().map_err(CoreError::Io)?;
+        let exe = exe.into_os_string().into_string().map_err(|_| {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "agentbox executable path is not valid UTF-8",
+            ))
+        })?;
+        let socket = proxy_socket(policy)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "proxy socket path is not valid UTF-8",
+                ))
+            })?;
+        let mut wrapped = vec![
+            exe,
+            "__forwarder".to_owned(),
+            "--socket".to_owned(),
+            socket,
+            "--port".to_owned(),
+            FORWARDER_PORT.to_string(),
+            "--".to_owned(),
+        ];
+        wrapped.extend_from_slice(command);
+        wrapped
+    } else {
+        command.to_vec()
+    };
+
     let mut cmd: Command;
     if has_bwrap {
         let helper = if has_landlock {
@@ -260,12 +300,12 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
         } else {
             None
         };
-        let args = bubblewrap_argv(policy, command, helper.as_deref())?;
+        let args = bubblewrap_argv(policy, &command, helper.as_deref())?;
         cmd = Command::new("bwrap");
         cmd.args(args);
     } else {
         let helper = landlock::helper_path()?;
-        let args = landlock_argv(policy, command, !has_bwrap)?;
+        let args = landlock_argv(policy, &command, !has_bwrap)?;
         cmd = Command::new(&helper);
         cmd.args(args);
         cmd.env_clear();

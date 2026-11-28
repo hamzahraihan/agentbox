@@ -19,6 +19,24 @@ const PROTECTED_PATHS: &[&str] = &[
     ".github/workflows",
 ];
 
+/// Registry hosts reachable in [`NetworkMode::Install`], fixed for the Run.
+pub const REGISTRY_HOSTS: &[&str] = &[
+    "registry.npmjs.org",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+];
+/// Loopback port the host-side install forwarder listens on.
+pub const FORWARDER_PORT: u16 = 3128;
+/// Unix socket name, inside the sandbox home, used to reach the forwarder.
+pub const PROXY_SOCKET_NAME: &str = "install-proxy.sock";
+/// Port used for HTTPS CONNECT tunnels to registry hosts.
+pub const CONNECT_PORT: u16 = 443;
+/// Port used for plain HTTP requests to registry hosts.
+pub const PLAIN_HTTP_PORT: u16 = 80;
+
 /// Network isolation mode for the sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkMode {
@@ -26,6 +44,13 @@ pub enum NetworkMode {
     Off,
     /// Allow network access inside the sandbox.
     On,
+    /// Reach only the fixed registry hosts through the install proxy.
+    ///
+    /// This is a Run-wide mode: the network namespace stays isolated for the
+    /// whole Run and every registry request goes through the host-side install
+    /// proxy. It requires the bubblewrap network namespace and cannot be
+    /// weakened by `--best-effort`.
+    Install,
 }
 
 /// Execution policy: where to run, what network mode, and how long to wait.
@@ -59,6 +84,11 @@ pub struct Policy {
     pub max_files_changed: Option<u64>,
     /// Soft budget for concurrent sandbox processes.
     pub max_processes_spawned: Option<u64>,
+}
+
+/// Path of the install proxy socket for *policy*, inside its sandbox home.
+pub fn proxy_socket(policy: &Policy) -> PathBuf {
+    policy.sandbox_home.join(PROXY_SOCKET_NAME)
 }
 
 /// Canonicalize a project path, resolving symlinks.

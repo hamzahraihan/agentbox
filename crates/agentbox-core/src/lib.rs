@@ -16,6 +16,7 @@ pub mod events;
 pub mod landlock;
 pub mod limits;
 pub mod policy;
+pub mod registry_proxy;
 pub mod runner;
 pub mod snapshot;
 
