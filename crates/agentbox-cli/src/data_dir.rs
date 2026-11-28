@@ -1,8 +1,9 @@
-//! Snapshot data-directory helpers.
+//! Snapshot and overlay data-directory helpers.
 //!
-//! Snapshots live under `$HOME`, outside the project, so a sandboxed run
-//! cannot rewrite its own history. The config-side violation log stays under
-//! `$HOME/.config/agentbox/`; this data-side root is deliberately separate.
+//! Snapshots and overlays live under `$HOME`, outside the project, so a
+//! sandboxed run cannot rewrite its own history. The config-side violation log
+//! stays under `$HOME/.config/agentbox/`; this data-side root is deliberately
+//! separate.
 
 use std::path::{Path, PathBuf};
 
@@ -19,13 +20,30 @@ use agentbox_core::snapshot::canonicalize_with_missing;
 /// resolved. A relative `HOME` is refused because it would resolve against the
 /// process working directory, which is the project during a Run.
 pub fn canonical_snapshots_root() -> Result<PathBuf, String> {
+    canonical_data_root("snapshots", "snapshot")
+}
+
+/// Resolve the canonical overlay root at `$HOME/.local/share/agentbox/overlays`.
+///
+/// Uses the same component-by-component `HOME` canonicalization as
+/// [`canonical_snapshots_root`], so a symlink or `..` in `HOME` cannot make the
+/// overlay root resolve inside the project.
+///
+/// # Errors
+/// Returns a clear error when `HOME` is unset, empty, relative, or cannot be
+/// resolved.
+pub fn canonical_overlays_root() -> Result<PathBuf, String> {
+    canonical_data_root("overlays", "overlay")
+}
+
+fn canonical_data_root(leaf: &str, label: &str) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| "HOME is not set; cannot locate the snapshot directory".to_string())?;
+        .ok_or_else(|| format!("HOME is not set; cannot locate the {label} directory"))?;
     let home = PathBuf::from(home);
     if !home.is_absolute() {
         return Err(format!(
-            "HOME must be an absolute path to locate snapshots: {}",
+            "HOME must be an absolute path to locate {label}s: {}",
             home.display()
         ));
     }
@@ -33,7 +51,7 @@ pub fn canonical_snapshots_root() -> Result<PathBuf, String> {
         .join(".local")
         .join("share")
         .join("agentbox")
-        .join("snapshots");
+        .join(leaf);
     canonicalize_with_missing(&raw).map_err(|err| err.to_string())
 }
 
@@ -94,4 +112,14 @@ pub fn project_snapshots_dir(canonical_project: &Path) -> Result<PathBuf, String
 /// Resolve the directory for one run inside a project's snapshot directory.
 pub fn run_dir(canonical_project: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(project_snapshots_dir(canonical_project)?.join(id))
+}
+
+/// Resolve the overlay directory for a canonical project path.
+pub fn project_overlays_dir(canonical_project: &Path) -> Result<PathBuf, String> {
+    Ok(canonical_overlays_root()?.join(project_key(canonical_project)))
+}
+
+/// Resolve the directory for one overlay run inside a project's overlay directory.
+pub fn overlay_run_dir(canonical_project: &Path, id: &str) -> Result<PathBuf, String> {
+    Ok(project_overlays_dir(canonical_project)?.join(id))
 }
