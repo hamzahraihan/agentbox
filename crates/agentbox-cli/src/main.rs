@@ -1,5 +1,6 @@
 mod data_dir;
 mod display;
+mod forwarder;
 mod fuse_view;
 mod setup;
 mod tui;
@@ -61,6 +62,15 @@ enum Command {
         #[arg(long)]
         mountpoint: PathBuf,
     },
+    #[command(name = "__forwarder", hide = true)]
+    Forwarder {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        port: u16,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -77,6 +87,11 @@ async fn main() {
         Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
         Command::Watchdog { mountpoint } => setup::watchdog(mountpoint),
+        Command::Forwarder {
+            socket,
+            port,
+            command,
+        } => forwarder::run(&socket, port, &command),
     };
     std::process::exit(code);
 }

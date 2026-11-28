@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use agentbox_core::backend::{plan, BackendKind, RunPlan};
 use agentbox_core::config::{resolve, CliOverrides};
-use agentbox_core::{Event, Policy, RunOutcome, SnapshotRequest};
+use agentbox_core::{Event, NetworkMode, Policy, RunOutcome, SnapshotRequest};
 
 use crate::data_dir::{self, canonical_snapshots_root, project_snapshots_dir, run_id};
 use crate::fuse_view;
@@ -21,7 +21,7 @@ pub struct RunFlags {
     pub project: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
-    #[arg(long, value_name = "on|off")]
+    #[arg(long, value_name = "on|off|install")]
     pub net: Option<String>,
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
@@ -113,6 +113,18 @@ pub fn prepare(
     }
     let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
     let plan = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
+    for reason in &plan.unenforced {
+        eprintln!("agentbox: not enforced: {reason}");
+    }
+    if !plan.layers.contains(&BackendKind::Bubblewrap) {
+        eprintln!("agentbox: not enforced: private /tmp, PID and network namespaces");
+    }
+    if settings.network == NetworkMode::Install && !plan.layers.contains(&BackendKind::Bubblewrap) {
+        return Err(
+            "--net install requires the bubblewrap network namespace; landlock alone cannot isolate the network"
+                .to_string(),
+        );
+    }
     for reason in &plan.unenforced {
         eprintln!("agentbox: not enforced: {reason}");
     }
