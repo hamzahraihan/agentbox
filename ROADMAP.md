@@ -79,8 +79,8 @@ These are the parts that translate to a lightweight design.
 - `agentbox undo --project <dir> [--snapshot <run-id>|latest]` restores files
   from a snapshot. It warns when commits happened during the run and never
   rewrites git history or touches `.git` and `.env*`.
-- Still planned: overlay mode, where the agent works on a copy, you review the
-  diff, then `agentbox apply` merges it back.
+- Overlay mode is done: the agent works on a copy, you review the diff with
+  `agentbox diff`, then `agentbox apply` merges it back.
 
 ### 4. Agent presets (S)
 
@@ -98,7 +98,7 @@ These are the parts that translate to a lightweight design.
 
 | Feature | What it does | Effort |
 |---|---|---|
-| Diff review (`agentbox diff`) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
+| Diff review (`agentbox diff`) (done) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
 | Budget guards | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
 | Install mode (done in #9) | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, enforced by a minimal registry proxy | M |
 | Learning mode | Records what a program tries to access and suggests a policy | M |
@@ -134,5 +134,5 @@ These are the parts that translate to a lightweight design.
 | M2 | Landlock backend, limits, protected paths, WSL guard, `doctor` |
 | M3 | Hostile test suite, benchmarks, first release |
 | M4 | Network modes done; credential proxy (#10) pending |
-| M5 | Apply, presets, templates |
+| M5 | Apply (done), presets, templates |
 | M6 | Diff review, budget guards, TUI |

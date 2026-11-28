@@ -36,6 +36,14 @@ _Avoid_: checkpoint, backup
 A working copy of the project folder used before reviewed changes are merged back.
 _Avoid_: staging copy, shadow copy
 
+**Apply**:
+The command that merges a reviewed overlay's work copy into the live project folder.
+_Avoid_: merge, commit overlay
+
+**Diff**:
+The command that lists the files an overlay changed, marking protected and suspicious paths.
+_Avoid_: changelog, status
+
 **Credential proxy**:
 An out-of-sandbox service that supplies real credentials to a run's outbound requests.
 Full hostname allow/denylists and credential injection remain in issue #10; Install mode uses a fixed, minimal registry proxy that carries no credentials.

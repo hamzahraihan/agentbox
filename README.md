@@ -23,7 +23,9 @@ cargo build --release -p agentbox-cli
 ## Usage
 
 ```sh
-agentbox run --project <dir> -- <command...>
+agentbox run --project <dir> [--overlay] -- <command...>
+agentbox diff --project <dir> [--overlay <run-id>|latest]
+agentbox apply --project <dir> [--overlay <run-id>|latest]
 agentbox doctor
 agentbox log --project <dir> [--tail] [--violations]
 agentbox undo --project <dir> [--snapshot <run-id>|latest]
@@ -34,6 +36,7 @@ agentbox undo --project <dir> [--snapshot <run-id>|latest]
 | Flag | Default | Meaning |
 |---|---|---|
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
+| `--overlay` | off | Run against a plain copy of the project folder; the live project folder is unchanged |
 | `--net <on\|off\|install>` | `off` | Network namespace is isolated by default; `on` gives full host access; `install` allows only fixed package-registry hosts through an enforcing proxy for the whole Run |
 | `--timeout <seconds>` | 600 | Kill the run and its whole process tree at the wall-clock deadline |
 | `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
@@ -58,7 +61,8 @@ unrelated runs; a hard per-run process cap needs cgroups v2 and is deferred.
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
 stderr. The child's exit code is passed through; `123` means a limit or budget
 was hit, `124` means timeout, `125` means a setup or policy error such as a
-missing `bwrap`.
+missing `bwrap`. `diff` and `apply` have their own exit codes, listed in
+[Overlay and apply](#overlay-and-apply); the run exit codes above are unchanged.
 
 A required layer that cannot be applied is a setup error (exit 125) naming the
 missing protection. Explicitly selecting one layer prints what the other does
@@ -124,7 +128,8 @@ Stack templates and Presets will sit below the config file when they land
   in-sandbox forwarder on `127.0.0.1:3128` relays to a pathname Unix socket in
   the sandbox `HOME`, and a host-side proxy exports that socket. The proxy
   allows only fixed npm, PyPI and crates.io hosts and denies arbitrary hosts.
-  It injects no credentials. A Landlock-only Run is refused with exit 125.- Empty child environment plus `PATH`, a sandbox-local `HOME`, `LANG` and
+  It injects no credentials. A Landlock-only Run is refused with exit 125.
+- Empty child environment plus `PATH`, a sandbox-local `HOME`, `LANG` and
   `TERM`. Inherited API keys are not passed through.
 - Read-only root filesystem with only the canonicalized project folder and the
   sandbox-local `HOME` writable, plus a private `/tmp`.
@@ -146,6 +151,9 @@ Stack templates and Presets will sit below the config file when they land
   60 CPU seconds, and 100 MiB per file. The runner cuts off total output at
   10 MiB and stops the run when the files-changed or process budgets are
   exceeded. Each hit emits a `limit_hit` event and exits 123.
+
+Hostname filtering arrives with the Credential proxy in issue #10; that general
+allow/denylist filtering applies beyond Install mode's fixed registry allowlist.
 
 A Landlock-only Run applies the same mount protections through the helper's
 private user/mount namespace, then drops all capabilities so the command cannot
@@ -193,6 +201,42 @@ project. Read access is not denied in v1, so a child can read snapshot
 contents. `.env*` files are never captured, so they are not exposed through
 this path. This is process-level isolation, not secrecy; see the
 [threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+
+## Overlay and apply
+
+`agentbox run --project <dir> --overlay -- <command...>` runs the command
+against a plain copy of the project folder. The child changes only the copy;
+the live project folder is untouched. Overlay copies live at
+`$HOME/.local/share/agentbox/overlays/<project-key>/<run-id>/`, outside the
+project. Each run directory holds `base/` (the pristine baseline), `work/`
+(the child's copy), and `metadata.toml`. Snapshots and undo are unchanged by
+overlay mode.
+
+The overlay copy excludes `.env*` entries, so the FUSE filtered view is not
+used for overlay runs. The WSL `/mnt` guard still applies. This is
+process-level isolation, not a microVM; see the
+[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+
+`agentbox diff --project <dir> [--overlay <run-id>|latest]` prints one line per
+changed file, sorted: `M <rel>` for modified files, `A <rel>` for added files,
+and `D <rel>` for deleted files. A protected path gets ` [protected]`. Another
+execute-later file gets ` [suspicious: <reason>]`. `diff` exits 0 after
+printing, 2 when no overlay exists, 125 when the project root or overlay
+metadata is refused, and 1 for an I/O failure.
+
+`agentbox apply --project <dir> [--overlay <run-id>|latest]` merges the work
+copy into the live project folder. Without `--overlay`, it picks the newest
+overlay for the project; `--overlay latest` does the same, and
+`--overlay <run-id>` selects that run id. If the live project folder changed
+since the overlay was taken, `apply` prints `conflict: <rel>` for each
+conflicting path, prints the diff, writes nothing, and exits 2. To resolve a
+conflict, edit the live file so its content and executable mode match the work
+version, then run
+plain `apply` again. It then succeeds and merges the remaining overlay-only
+files. `apply` never merges protected or suspicious changes from the work copy:
+it refuses with exit 125 and names the path. Its exit codes are 0 for success,
+2 for a conflict or no overlay, 125 for a refused project root, bad metadata,
+or a protected change, and 1 for an I/O failure.
 
 Not included yet: Presets and Stack templates. See
 [ROADMAP.md](ROADMAP.md) for the order in which those land.
@@ -242,10 +286,11 @@ The tests drive the built binary against throwaway directories with a fake
 - Denial guarantees: `tests/escape_write.rs`, `tests/escape_env.rs`,
   `tests/escape_net.rs`, `tests/escape_protected.rs`, `tests/escape_dotenv.rs`,
   `tests/escape_mnt.rs`, `tests/escape_landlock.rs`, `tests/escape_fs.rs`,
-  `tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs` and
-  `tests/fail_closed.rs`.
+  `tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs`,
+  `tests/fail_closed.rs` and `tests/install_net.rs`. The Install-mode test
+  serves its fake registry from a loopback listener.
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
-  `tests/doctor.rs` and `tests/smoke.rs`.
+  `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
 - Limits and budgets: `tests/limits.rs`.
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
 - TUI and one-Run opt-in: `tests/allow_once.rs` and `tests/allow_once_pty.rs`
