@@ -1,4 +1,6 @@
+mod apply;
 mod data_dir;
+mod diff;
 mod display;
 mod forwarder;
 mod fuse_view;
@@ -56,6 +58,18 @@ enum Command {
         #[arg(long)]
         snapshot: Option<String>,
     },
+    Apply {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        overlay: Option<String>,
+    },
+    Diff {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        overlay: Option<String>,
+    },
     Doctor,
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
@@ -84,6 +98,8 @@ async fn main() {
             violations,
         } => log(project, tail, violations),
         Command::Undo { project, snapshot } => undo::run(project, snapshot),
+        Command::Apply { project, overlay } => apply::run(project, overlay),
+        Command::Diff { project, overlay } => diff::run(project, overlay),
         Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
         Command::Watchdog { mountpoint } => setup::watchdog(mountpoint),
