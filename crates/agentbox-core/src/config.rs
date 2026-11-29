@@ -1,4 +1,5 @@
-//! Policy loading: built-in defaults, then the config file, then CLI flags.
+//! Policy loading: built-in defaults, then the preset/stack profiles, then the
+//! config file, then CLI flags.
 //!
 //! The config file lives outside the Project folder at
 //! `~/.config/agentbox/config.toml` (`--config` overrides the path). A named
@@ -6,6 +7,8 @@
 //! to defaults, because that could hand a run weaker rules than the user asked
 //! for.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +17,7 @@ use serde::Deserialize;
 use crate::backend::BackendKind;
 use crate::error::CoreError;
 use crate::policy::NetworkMode;
+use crate::presets::{self, PRESET_NAMES, STACK_NAMES};
 
 /// Built-in wall-clock timeout: ten minutes.
 pub const DEFAULT_WALL_SECONDS: u64 = 600;
@@ -30,6 +34,47 @@ pub const DEFAULT_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 /// Built-in soft budget for files changed during a Run.
 pub const DEFAULT_FILES_CHANGED: u64 = 100;
 
+/// One credential the host-side proxy injects into absolute HTTP requests.
+///
+/// The real `value` never reaches the child: it stays in the host config and
+/// the proxy process. `Debug` redacts it so an accidental log cannot leak it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    /// Child environment variable that receives the placeholder value.
+    pub env: String,
+    /// Exact upstream hostname this credential belongs to.
+    pub host: String,
+    /// HTTP header name set on absolute-form requests to that host.
+    pub header: String,
+    /// Real secret value, held only by the host-side proxy.
+    pub value: String,
+    /// Optional child environment variable that receives the proxy base URL.
+    pub base_url_env: Option<String>,
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credential")
+            .field("env", &self.env)
+            .field("host", &self.host)
+            .field("header", &self.header)
+            .field("value", &"<redacted>")
+            .field("base_url_env", &self.base_url_env)
+            .finish()
+    }
+}
+
+/// Hostname filter and credentials for [`NetworkMode::Proxy`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProxySettings {
+    /// Exact hostnames allowed through the proxy.
+    pub allow: Vec<String>,
+    /// Exact hostnames denied even when they appear in `allow`.
+    pub deny: Vec<String>,
+    /// Credentials injected by the host-side proxy.
+    pub credentials: Vec<Credential>,
+}
+
 /// Effective values after all policy layers have been applied.
 ///
 /// A `None` limit means the user explicitly asked for "unlimited"; defaults
@@ -38,6 +83,8 @@ pub const DEFAULT_FILES_CHANGED: u64 = 100;
 pub struct Settings {
     /// Whether network access is permitted in the sandbox.
     pub network: NetworkMode,
+    /// Hostname filter and credentials for proxy mode.
+    pub proxy: ProxySettings,
     /// Wall-clock timeout for the run.
     pub timeout: Option<Duration>,
     /// Which isolation layers to apply.
@@ -48,6 +95,12 @@ pub struct Settings {
     pub allow_dotenv: bool,
     /// Whether `/mnt` stays visible under WSL.
     pub allow_mnt: bool,
+    /// Read-only system paths added by the selected agent preset or stack
+    /// template.
+    pub read_paths: Vec<String>,
+    /// Effective exact hostnames for proxy mode: config `proxy.allow` when
+    /// present, otherwise the preset/stack host union.
+    pub hosts: Vec<String>,
     /// Maximum virtual memory in bytes (RLIMIT_AS).
     pub memory_limit: Option<u64>,
     /// Maximum CPU time in seconds (RLIMIT_CPU).
@@ -68,6 +121,8 @@ pub struct Settings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ConfigFile {
+    proxy: Option<ProxyConfigFile>,
+    credentials: Option<BTreeMap<String, CredentialConfigFile>>,
     net: Option<String>,
     timeout: Option<u64>,
     backend: Option<String>,
@@ -81,6 +136,22 @@ struct ConfigFile {
     output_size_limit: Option<u64>,
     max_files_changed: Option<u64>,
     max_processes_spawned: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProxyConfigFile {
+    allow: Option<Vec<String>>,
+    deny: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CredentialConfigFile {
+    host: String,
+    header: String,
+    value: String,
+    base_url_env: Option<String>,
 }
 
 /// Values supplied on the command line. `None` means the flag was not given.
@@ -112,10 +183,15 @@ pub struct CliOverrides {
     pub max_files_changed: Option<u64>,
     /// Value of `--max-processes-spawned`, when present.
     pub max_processes_spawned: Option<u64>,
+    /// Value of `--agent`, when present.
+    pub agent: Option<String>,
+    /// Value of `--stack`, when present.
+    pub stack: Option<String>,
 }
 
 /// Resolve [`Settings`] and return notices describing every default that was
-/// weakened. Later layers win: built-in defaults, config file, CLI flags.
+/// weakened. Later layers win: built-in defaults, then the agent preset and
+/// stack template, then the config file, then CLI flags.
 pub fn resolve(
     project: &Path,
     explicit: Option<&Path>,
@@ -146,8 +222,39 @@ pub fn resolve(
         "off" => NetworkMode::Off,
         "on" => NetworkMode::On,
         "install" => NetworkMode::Install,
-        other => return Err(invalid("net", other, "off, on or install")),
+        "proxy" => NetworkMode::Proxy,
+        other => return Err(invalid("net", other, "off, on or install, or proxy")),
     };
+    let agent = match overrides.agent.as_deref() {
+        Some(name) => Some(presets::preset(name).ok_or_else(|| {
+            CoreError::Config(format!(
+                "unknown agent preset {name:?}; valid agent presets: {}",
+                PRESET_NAMES.join(", ")
+            ))
+        })?),
+        None => None,
+    };
+    let stack_profile = match overrides.stack.as_deref() {
+        Some(name) => Some(presets::stack(name).ok_or_else(|| {
+            CoreError::Config(format!(
+                "unknown stack template {name:?}; valid stack templates: {}",
+                STACK_NAMES.join(", ")
+            ))
+        })?),
+        None => None,
+    };
+
+    let mut read_paths: Vec<String> = Vec::new();
+    let mut profile_hosts: Vec<String> = Vec::new();
+    for profile in [stack_profile, agent].into_iter().flatten() {
+        for path in profile.read_paths {
+            push_unique(&mut read_paths, path);
+        }
+        for host in profile.hosts {
+            push_unique(&mut profile_hosts, host);
+        }
+    }
+    let proxy = parse_proxy(&file, network, &profile_hosts)?;
 
     let backend_text = overrides
         .backend
@@ -201,12 +308,25 @@ pub fn resolve(
         .unwrap_or(false);
     let allow_mnt = overrides.allow_mnt.or(file.allow_mnt).unwrap_or(false);
 
+    let hosts = proxy.allow.clone();
     let mut notices = Vec::new();
     if network == NetworkMode::Install {
         notices.push(
             "network is restricted to package registries through the install proxy for this whole Run"
                 .to_string(),
         );
+    }
+    if network == NetworkMode::Proxy {
+        notices.push(
+            "network is restricted to configured hosts through the credential proxy for this whole Run; credentials are injected by the host-side proxy"
+                .to_string(),
+        );
+    }
+    if let Some(profile) = agent {
+        notices.push(format!("agent preset: {}", profile.name));
+    }
+    if let Some(profile) = stack_profile {
+        notices.push(format!("stack template: {}", profile.name));
     }
     if allow_dotenv {
         notices.push("policy opt-out: .env* files are visible".to_string());
@@ -232,6 +352,9 @@ pub fn resolve(
     Ok((
         Settings {
             network,
+            proxy,
+            read_paths,
+            hosts,
             timeout,
             backend,
             best_effort,
@@ -256,6 +379,160 @@ fn limit(value: Option<u64>, default: u64) -> Option<u64> {
         0 => None,
         n => Some(n),
     }
+}
+
+/// Append *value* to *list* unless it is already there.
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    if !list.iter().any(|existing| existing == value) {
+        list.push(value.to_owned());
+    }
+}
+
+/// Environment names agentbox sets itself; a credential must not overwrite one.
+const RESERVED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TERM",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "AGENTBOX_PROXY_BASE_URL",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+];
+
+/// Parse and validate the proxy tables. A malformed table is an error even
+/// when proxy mode is not selected, so a broken config cannot be ignored.
+/// `proxy.allow` completely replaces *preset_hosts*; when it is absent the
+/// preset/stack hosts supply the allow list.
+fn parse_proxy(
+    file: &ConfigFile,
+    network: NetworkMode,
+    preset_hosts: &[String],
+) -> Result<ProxySettings, CoreError> {
+    let table = file.proxy.as_ref();
+    let raw_credentials = file.credentials.as_ref();
+    if network != NetworkMode::Proxy
+        && table.is_none()
+        && raw_credentials.is_none()
+        && preset_hosts.is_empty()
+    {
+        return Ok(ProxySettings::default());
+    }
+
+    let config_allow = table.and_then(|entry| entry.allow.as_deref());
+    let allow = match config_allow {
+        Some(raw) => normalize_hosts(raw, "proxy.allow")?,
+        None => normalize_hosts(preset_hosts, "preset or stack host")?,
+    };
+    let deny = normalize_hosts(
+        table.and_then(|entry| entry.deny.as_deref()).unwrap_or(&[]),
+        "proxy.deny",
+    )?;
+
+    let mut credentials = Vec::new();
+    if let Some(raw) = raw_credentials {
+        for (env, entry) in raw {
+            if !is_env_name(env) || RESERVED_ENV.contains(&env.as_str()) {
+                return Err(CoreError::Config(format!(
+                    "invalid credential environment name {env:?}; expected an unused name made of letters, digits and underscores"
+                )));
+            }
+            let host = normalize_host(&entry.host, "credential host")?;
+            // A user-curated allowlist is authoritative: a credential must
+            // target one of its hosts. An allowlist supplied by preset/stack
+            // templates is built-in data, so only deny and hostname checks
+            // apply to its credential hosts.
+            if config_allow.is_some() && !allow.contains(&host) {
+                return Err(CoreError::Config(format!(
+                    "credential {env} host {host:?} is not in proxy.allow"
+                )));
+            }
+            if deny.contains(&host) {
+                return Err(CoreError::Config(format!(
+                    "credential {env} host {host:?} is in proxy.deny"
+                )));
+            }
+            if !is_http_token(&entry.header) {
+                return Err(CoreError::Config(format!(
+                    "invalid credential {env} header {:?}; expected an HTTP token",
+                    entry.header
+                )));
+            }
+            if entry.value.is_empty() {
+                return Err(CoreError::Config(format!(
+                    "credential {env} value must not be empty"
+                )));
+            }
+            let base_url_env = match &entry.base_url_env {
+                Some(name) => {
+                    if !is_env_name(name) || RESERVED_ENV.contains(&name.as_str()) {
+                        return Err(CoreError::Config(format!(
+                            "invalid credential {env} base_url_env {name:?}; expected an unused environment variable name"
+                        )));
+                    }
+                    Some(name.clone())
+                }
+                None => None,
+            };
+            credentials.push(Credential {
+                env: env.clone(),
+                host,
+                header: entry.header.clone(),
+                value: entry.value.clone(),
+                base_url_env,
+            });
+        }
+    }
+
+    if network == NetworkMode::Proxy {
+        if allow.is_empty() {
+            return Err(CoreError::Config(
+                "--net proxy requires a non-empty proxy.allow list".to_string(),
+            ));
+        }
+        if credentials.is_empty() {
+            return Err(CoreError::Config(
+                "--net proxy requires at least one [credentials.NAME] entry".to_string(),
+            ));
+        }
+    }
+
+    Ok(ProxySettings {
+        allow,
+        deny,
+        credentials,
+    })
+}
+
+fn normalize_hosts(raw: &[String], key: &str) -> Result<Vec<String>, CoreError> {
+    raw.iter().map(|host| normalize_host(host, key)).collect()
+}
+
+fn normalize_host(host: &str, key: &str) -> Result<String, CoreError> {
+    let host = host.to_ascii_lowercase();
+    if !crate::policy::is_hostname(&host) {
+        return Err(CoreError::Config(format!(
+            "invalid {key} host {host:?}; expected a hostname, not an IP literal"
+        )));
+    }
+    Ok(host)
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
 /// Load the named config, or the default one when it exists and no path was

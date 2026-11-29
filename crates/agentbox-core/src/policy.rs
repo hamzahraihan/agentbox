@@ -4,11 +4,12 @@
 //! config file) and read by the backend and the runner. It owns the temporary
 //! home directory it creates and removes it on drop.
 
+use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::config::Settings;
+use crate::config::{ProxySettings, Settings};
 use crate::error::CoreError;
 
 const PROTECTED_PATHS: &[&str] = &[
@@ -47,6 +48,36 @@ pub fn is_suspicious_relative(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// True when *host* is a plain DNS hostname, never an IP literal or a
+/// bracketed address.
+///
+/// Hostname filtering is exact and case-insensitive at the comparison site;
+/// this check only rejects authorities that could alias an IP or smuggle a
+/// userinfo/port into the host field.
+pub fn is_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('[') || host.ends_with(']') {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if host
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
 /// Registry hosts reachable in [`NetworkMode::Install`], fixed for the Run.
 pub const REGISTRY_HOSTS: &[&str] = &[
     "registry.npmjs.org",
@@ -79,6 +110,13 @@ pub enum NetworkMode {
     /// proxy. It requires the bubblewrap network namespace and cannot be
     /// weakened by `--best-effort`.
     Install,
+    /// Reach only configured hosts through the credential proxy.
+    ///
+    /// Like [`NetworkMode::Install`], this is a Run-wide mode that requires
+    /// the bubblewrap network namespace. The host-side proxy filters hostnames
+    /// and injects configured credentials into absolute-form HTTP requests;
+    /// the child sees only placeholder environment variables.
+    Proxy,
 }
 
 /// Execution policy: where to run, what network mode, and how long to wait.
@@ -88,6 +126,8 @@ pub struct Policy {
     pub project: PathBuf,
     /// Whether network access is permitted.
     pub network: NetworkMode,
+    /// Hostname filter and credentials for [`NetworkMode::Proxy`].
+    pub proxy: ProxySettings,
     /// Optional timeout for the sandboxed process.
     pub timeout: Option<Duration>,
     /// Temporary home directory mounted as `HOME` inside the sandbox.
@@ -104,6 +144,10 @@ pub struct Policy {
     pub view_is_fuse: bool,
     /// Whether `/mnt` must be hidden from the child under WSL.
     pub hide_mnt: bool,
+    /// Canonicalized system paths added read-only by presets or stacks.
+    pub read_paths: Vec<PathBuf>,
+    /// Effective proxy allowlist from presets, stacks and config.
+    pub hosts: Vec<String>,
     /// Maximum virtual memory in bytes (RLIMIT_AS).
     pub memory_limit: Option<u64>,
     /// Maximum CPU time in seconds (RLIMIT_CPU).
@@ -198,6 +242,20 @@ impl Policy {
         refuse_hard_links(&project)?;
         let hide_mnt = wsl_detected() && !settings.allow_mnt;
 
+        let mut read_paths = Vec::new();
+        for candidate in &settings.read_paths {
+            let path = PathBuf::from(candidate);
+            if !path.exists() {
+                continue;
+            }
+            let canonical = path.canonicalize().map_err(|err| {
+                CoreError::ProjectRootRefused(format!("cannot canonicalize {candidate}: {err}"))
+            })?;
+            if !read_paths.contains(&canonical) {
+                read_paths.push(canonical);
+            }
+        }
+
         let sandbox_home = std::env::temp_dir().join(format!(
             "agentbox-home-{}-{}",
             std::process::id(),
@@ -208,12 +266,15 @@ impl Policy {
         Ok(Policy {
             project,
             network: settings.network,
+            proxy: settings.proxy.clone(),
             timeout: settings.timeout,
             sandbox_home,
             protected,
             project_view: None,
             view_is_fuse: false,
             hide_mnt,
+            read_paths,
+            hosts: settings.hosts.clone(),
             memory_limit: settings.memory_limit,
             cpu_limit: settings.cpu_limit,
             process_limit: settings.process_limit,

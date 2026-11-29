@@ -17,6 +17,7 @@ pub mod landlock;
 pub mod limits;
 pub mod overlay;
 pub mod policy;
+pub mod presets;
 pub mod registry_proxy;
 pub mod runner;
 pub mod snapshot;
@@ -24,13 +25,14 @@ pub mod snapshot;
 pub use backend::{
     Backend, BackendKind, BackendStatus, BubblewrapBackend, LandlockBackend, RunPlan,
 };
-pub use config::{resolve, CliOverrides, Settings};
+pub use config::{resolve, CliOverrides, Credential, ProxySettings, Settings};
 pub use error::CoreError;
 pub use events::{Event, EventEnvelope};
 pub use overlay::{OverlayChange, OverlayChangeKind, OverlayMeta, OverlayOutcome};
 pub use policy::{
-    canonicalize_project, is_protected_relative, is_suspicious_relative, validate_project_root,
-    NetworkMode, Policy,
+    canonicalize_project, is_hostname, is_protected_relative, is_suspicious_relative,
+    validate_project_root, NetworkMode, Policy,
 };
+pub use presets::{preset, stack, Profile, PRESET_NAMES, STACK_NAMES};
 pub use runner::{run, RunOutcome};
 pub use snapshot::{SnapshotMeta, SnapshotRequest};
