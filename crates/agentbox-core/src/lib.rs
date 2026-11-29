@@ -21,6 +21,7 @@ pub mod presets;
 pub mod registry_proxy;
 pub mod runner;
 pub mod snapshot;
+pub mod suggestions;
 
 pub use backend::{
     Backend, BackendKind, BackendStatus, BubblewrapBackend, LandlockBackend, RunPlan,
@@ -36,3 +37,4 @@ pub use policy::{
 pub use presets::{preset, stack, Profile, PRESET_NAMES, STACK_NAMES};
 pub use runner::{run, RunOutcome};
 pub use snapshot::{SnapshotMeta, SnapshotRequest};
+pub use suggestions::{Signal, Suggestion, SuggestionSource};

@@ -110,7 +110,7 @@ These are the parts that translate to a lightweight design.
 | Diff review (`agentbox diff`) (done) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
 | Budget guards | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
 | Install mode (done in #9) | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, enforced by a minimal registry proxy | M |
-| Learning mode | Records what a program tries to access and suggests a policy | M |
+| Learning mode (done in #14) | Read-only suggestions from observable events and bundled Preset/Stack data; no silent-denial inference | M |
 | Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
 | Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
 | Honeypot canaries | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Great demo against prompt injection. Detection is the hard part, so document its limits | M |
@@ -144,4 +144,4 @@ These are the parts that translate to a lightweight design.
 | M3 | Hostile test suite, benchmarks, first release |
 | M4 | Network modes done; credential proxy (#10) done |
 | M5 | Apply (done), presets and templates (done in #8) |
-| M6 | Diff review, budget guards, TUI, daemon/attach/stop (#13) |
+| M6 | Diff review, budget guards, TUI, daemon/attach/stop (#13), learning mode (#14) |

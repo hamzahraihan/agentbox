@@ -75,6 +75,12 @@ no PID namespace, so `stop` kills descendants by walking `/proc` rather than
 relying on namespace teardown; `stop` verifies that no descendant survives
 before it exits 0 (`crates/agentbox-cli/tests/stop.rs`).
 
+Learning mode reads only observable limit hits, filtered-view denials and
+bundled Preset/Stack data; it never infers silent EACCES denials and never
+applies a suggestion. `agentbox learn` is read-only and states those limits in
+its output (`crates/agentbox-cli/tests/learn.rs`,
+[ADR 0019](docs/adr/0019-learning-mode-observability.md)).
+
 Any documentation that says "secure" or "isolated" must link to this section.
 
 ## 4. Environment
@@ -184,6 +190,7 @@ agentbox undo --project <dir> [--snapshot <run-id>|latest]
 agentbox daemon --project <dir> [flags] -- <command...>
 agentbox attach --project <dir> [--run <run-id>|latest]
 agentbox stop --project <dir> [--run <run-id>|latest]
+agentbox learn --project <dir>
 ```
 
 - The child's stdout goes to stdout. agentbox's own messages go to stderr.
@@ -198,6 +205,9 @@ agentbox stop --project <dir> [--run <run-id>|latest]
   child's output goes to the journal, not stdout. `attach` and `stop` use
   `0` success, `2` no matching Run, `125` refused project or invalid metadata,
   and `1` I/O failure.
+- `learn` prints one JSON object per line and uses `0` after printing, `1` for
+  I/O or formatting failures, and `125` for a refused project or unreadable
+  Policy file.
 
 ## 12. Rules for AI agents working in this repo
 

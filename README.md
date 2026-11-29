@@ -33,6 +33,7 @@ agentbox undo --project <dir> [--snapshot <run-id>|latest]
 agentbox daemon --project <dir> [flags] -- <command...>
 agentbox attach --project <dir> [--run <run-id>|latest]
 agentbox stop --project <dir> [--run <run-id>|latest]
+agentbox learn --project <dir>
 ```
 
 `run` flags:
@@ -70,7 +71,9 @@ was hit, `124` means timeout, `125` means a setup or policy error such as a
 missing `bwrap`. `diff` and `apply` have their own exit codes, listed in
 [Overlay and apply](#overlay-and-apply); the run exit codes above are unchanged.
 `daemon`, `attach` and `stop` have their own codes, listed in
-[Daemon Runs, attach and stop](#daemon-runs-attach-and-stop).
+[Daemon Runs, attach and stop](#daemon-runs-attach-and-stop). `learn` exits `0`
+after printing suggestions, `1` for an I/O or formatting failure, and `125` for
+a refused project root or an unreadable Policy file.
 
 A required layer that cannot be applied is a setup error (exit 125) naming the
 missing protection. Explicitly selecting one layer prints what the other does
@@ -387,6 +390,34 @@ design ([ADR 0009](docs/adr/0009-violation-log-scope.md)). Use
 `agentbox log --project <dir> --violations` to read this feed; without
 `--violations`, `log` lists snapshots.
 
+## Learning mode
+
+`agentbox learn --project <dir>` prints reviewable Policy suggestions as JSONL
+on stdout. The first record is a `kind: "limitations"` object stating that
+suggestions use only observable events and bundled Preset/Stack data, that
+silent EACCES denials are not inferred, and that nothing is applied without
+explicit approval. Each following record has `source` (`denied`, `limit_hit`,
+`preset` or `stack`), `policy_change`, `proposed_value` and `rationale`.
+
+Evidence comes from the observable limit hits in
+`~/.config/agentbox/violations.jsonl` and from `Denied` and `LimitHit` events in
+the per-Run journals under
+`$HOME/.local/share/agentbox/runs/<project-key>/<run-id>/`. An observed
+`allow_dotenv` denial suggests the one-Run opt-out; an observed limit hit
+suggests the built-in default, or double the current value when it already equals
+that default. Bundled presets and stacks contribute candidate read paths and
+hostnames only, never writes or credentials
+([ADR 0006](docs/adr/0006-presets-read-and-host-only.md)).
+
+Learning mode is read-only: it never rewrites the Policy file, starts a Run or
+captures a Snapshot. Bubblewrap and Landlock EACCES denials and proxy rejections
+emit no event, so Learning mode cannot suggest a change for them and does not
+claim to infer silent denials
+([ADR 0009](docs/adr/0009-violation-log-scope.md),
+[ADR 0019](docs/adr/0019-learning-mode-observability.md)). See the
+[threat model](AGENTS.md#3-threat-model) for the exact boundary;
+`crates/agentbox-cli/tests/learn.rs` covers both the suggestions and the limits.
+
 ## Verification
 
 ```sh
@@ -416,6 +447,10 @@ The tests drive the built binary against throwaway directories with a fake
   `tests/attach_pty.rs` (the committed PTY test) and `tests/daemon_cli.rs`. They
   cover survival of CLI exit, journal replay, whole-tree stop on both backends,
   read-only attach, and unchanged cleanup for ordinary Runs.
+- Learning mode: `tests/learn.rs` covers evidence-backed suggestions from an
+  observable denial, an observable limit hit and bundled templates, plus
+  negative tests that silent denials are not inferred and that nothing is
+  applied automatically.
 - Normal work still functions: `tests/positive.rs` proves `git`, `python` and
   `cargo` work inside the project.
 - Snapshots and undo: `tests/undo_happy.rs`, `tests/snapshot_contents.rs`,

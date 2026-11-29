@@ -6,6 +6,7 @@ mod display;
 mod forwarder;
 mod fuse_view;
 mod journal;
+mod learn;
 mod process_tree;
 mod run_state;
 mod setup;
@@ -77,6 +78,10 @@ enum Command {
         overlay: Option<String>,
     },
     Doctor,
+    Learn {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     Stop {
         #[arg(long)]
         project: Option<PathBuf>,
@@ -135,6 +140,7 @@ async fn main() {
         Command::Diff { project, overlay } => diff::run(project, overlay),
         Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
+        Command::Learn { project } => learn::run(project),
         Command::Stop { project, run } => stop::run(project, run),
         Command::Attach { project, run } => tui::attach(project, run).await,
         Command::Daemon { flags, command } => daemon::run(flags, command),

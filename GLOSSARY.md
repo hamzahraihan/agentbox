@@ -100,8 +100,13 @@ _Avoid_: connect, join session
 The command that requests termination of a daemon Run and verifies that no descendant survives before exiting 0.
 _Avoid_: kill, shutdown
 
+**Learning mode**:
+A read-only analysis that suggests Policy changes from observable events and bundled Preset/Stack data. It never infers silent EACCES denials and never applies a change.
+_Avoid_: auto-fix, inferred denial
+
 See the [threat model](AGENTS.md#3-threat-model) for the daemon no-orphans
 exception. Survival is covered by `crates/agentbox-cli/tests/daemon.rs`, tree
 termination by `crates/agentbox-cli/tests/stop.rs`, read-only attach by
 `crates/agentbox-cli/tests/attach_pty.rs`, and unchanged ordinary-run cleanup by
-`crates/agentbox-cli/tests/daemon_cli.rs`.
+`crates/agentbox-cli/tests/daemon_cli.rs`. Learning mode's observable-only
+limit is covered by `crates/agentbox-cli/tests/learn.rs` and ADR 0019.
