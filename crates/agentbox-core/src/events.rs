@@ -4,10 +4,10 @@
 //! a `tokio::sync::mpsc` channel, and [`EventEnvelope`] wraps them with the
 //! schema version the CLI's `--json` mode treats as a public API.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// An event emitted during a sandboxed run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// The sandboxed command was launched.
@@ -49,7 +49,7 @@ pub enum Event {
 }
 
 /// JSON envelope wrapping an [`Event`] with a schema version.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventEnvelope {
     /// Schema version. Currently always `1`.
     pub version: u8,
