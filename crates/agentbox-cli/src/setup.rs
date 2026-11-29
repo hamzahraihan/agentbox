@@ -21,7 +21,7 @@ pub struct RunFlags {
     pub project: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
-    #[arg(long, value_name = "on|off|install")]
+    #[arg(long, value_name = "on|off|install|proxy")]
     pub net: Option<String>,
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
@@ -51,6 +51,10 @@ pub struct RunFlags {
     pub max_files_changed: Option<u64>,
     #[arg(long)]
     pub max_processes_spawned: Option<u64>,
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    pub stack: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -106,6 +110,8 @@ pub fn prepare(
         output_size_limit: flags.output_size_limit,
         max_files_changed: flags.max_files_changed,
         max_processes_spawned: flags.max_processes_spawned,
+        agent: flags.agent,
+        stack: flags.stack,
     };
 
     let (settings, notices) =
@@ -115,9 +121,11 @@ pub fn prepare(
     }
     let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
     let plan = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
-    if settings.network == NetworkMode::Install && !plan.layers.contains(&BackendKind::Bubblewrap) {
+    if matches!(settings.network, NetworkMode::Install | NetworkMode::Proxy)
+        && !plan.layers.contains(&BackendKind::Bubblewrap)
+    {
         return Err(
-            "--net install requires the bubblewrap network namespace; landlock alone cannot isolate the network"
+            "--net install/proxy requires the bubblewrap network namespace; landlock alone cannot isolate the network"
                 .to_string(),
         );
     }
