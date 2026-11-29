@@ -303,6 +303,40 @@ pub fn default_backend() -> &'static dyn Backend {
     &BubblewrapBackend
 }
 
+/// Environment variables for proxy modes, shared by the direct child env and
+/// bwrap's `--setenv` flags. Real credential values are never included: the
+/// child gets placeholders and a loopback base URL only.
+fn proxy_env(policy: &Policy) -> Vec<(String, OsString)> {
+    let mut vars = Vec::new();
+    if !matches!(policy.network, NetworkMode::Install | NetworkMode::Proxy) {
+        return vars;
+    }
+    let proxy = OsString::from(format!("http://127.0.0.1:{FORWARDER_PORT}"));
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        vars.push((key.to_owned(), proxy.clone()));
+    }
+    if policy.network == NetworkMode::Proxy {
+        vars.push(("AGENTBOX_PROXY_BASE_URL".to_owned(), proxy.clone()));
+        for credential in &policy.proxy.credentials {
+            vars.push((
+                credential.env.clone(),
+                OsString::from("agentbox-placeholder"),
+            ));
+            if let Some(name) = &credential.base_url_env {
+                vars.push((name.clone(), proxy.clone()));
+            }
+        }
+    }
+    vars
+}
+
 /// The environment variables a sandboxed child receives.
 ///
 /// The child starts with a cleared environment; this map is the complete
@@ -316,17 +350,8 @@ pub fn child_env(policy: &Policy) -> std::collections::BTreeMap<OsString, OsStri
     );
     env.insert("LANG".into(), env_or("LANG", "C.UTF-8"));
     env.insert("TERM".into(), env_or("TERM", "dumb"));
-    if policy.network == NetworkMode::Install {
-        let proxy = OsString::from(format!("http://127.0.0.1:{FORWARDER_PORT}"));
-        for key in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-        ] {
-            env.insert(key.into(), proxy.clone());
-        }
+    for (key, value) in proxy_env(policy) {
+        env.insert(OsString::from(key), value);
     }
     if policy.view_is_fuse {
         env.insert("GIT_DISCOVERY_ACROSS_FILESYSTEM".into(), "1".into());
@@ -387,6 +412,11 @@ pub fn bubblewrap_argv(
         args.push(src.as_os_str().to_owned());
         args.push(dest.as_os_str().to_owned());
     }
+    for path in &policy.read_paths {
+        args.push("--ro-bind".into());
+        args.push(path.as_os_str().to_owned());
+        args.push(path.as_os_str().to_owned());
+    }
     if policy.hide_mnt {
         args.push("--tmpfs".into());
         args.push("/mnt".into());
@@ -406,17 +436,8 @@ pub fn bubblewrap_argv(
             OsStr::new("1"),
         );
     }
-    if policy.network == NetworkMode::Install {
-        let proxy = format!("http://127.0.0.1:{FORWARDER_PORT}");
-        for key in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-        ] {
-            push_setenv(&mut args, key, OsStr::new(&proxy));
-        }
+    for (key, value) in proxy_env(policy) {
+        push_setenv(&mut args, &key, &value);
     }
 
     args.push("--die-with-parent".into());
@@ -468,6 +489,10 @@ pub fn landlock_argv(
         args.push("--ro".into());
         args.push(path.as_os_str().to_owned());
     }
+    for path in &policy.read_paths {
+        args.push("--ro".into());
+        args.push(path.as_os_str().to_owned());
+    }
     args.push("--".into());
     for arg in command {
         args.push(arg.into());
@@ -500,6 +525,9 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
     );
     for (src, dest) in protected_mounts(policy) {
         push("ro-bind", src, &dest);
+    }
+    for path in &policy.read_paths {
+        push("ro-bind", path, path);
     }
     if policy.hide_mnt {
         push("tmpfs", Path::new(""), Path::new("/mnt"));
