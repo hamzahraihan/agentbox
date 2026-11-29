@@ -247,6 +247,56 @@ fn stop_escalates_when_the_supervisor_does_not_acknowledge() {
 }
 
 #[test]
+fn stop_kills_a_live_root_after_its_supervisor_died() {
+    let fixture = Fixture::new();
+    let token = unique_token("STALESUP");
+    let mut child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg("import time; time.sleep(300)")
+        .arg(&token)
+        .spawn()
+        .expect("spawn a stand-in run root");
+    let root = child.id();
+    let root_start = start_time(root).expect("stand-in root start time");
+    let id = "20000000000000000000-5";
+    let project = fixture.project.canonicalize().expect("canonical project");
+    let dir = daemon_state_dir(&fixture.home, &project, id);
+    std::fs::create_dir_all(&dir).expect("create fake state dir");
+    let value = serde_json::json!({
+        "state": "running",
+        "run_id": id,
+        "project": project.to_string_lossy(),
+        "started_at": 0,
+        "supervisor_pid": 2147483647u64,
+        "supervisor_starttime": 1,
+        "root_pid": root,
+        "root_starttime": root_start,
+        "command": [],
+        "exit_code": null,
+        "error": null,
+        "finished_at": null,
+    });
+    std::fs::write(
+        dir.join("status.json"),
+        serde_json::to_string(&value).expect("serialize status"),
+    )
+    .expect("write status");
+
+    let output = stop(&fixture, id);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        poll_until(|| processes_matching(&token).is_empty()),
+        "a live run root must be killed even when the supervisor is already gone"
+    );
+    let _ = child.wait();
+}
+
+#[test]
 fn stop_refuses_invalid_metadata_with_125() {
     let fixture = Fixture::new();
     let project = fixture.project.canonicalize().expect("canonical project");

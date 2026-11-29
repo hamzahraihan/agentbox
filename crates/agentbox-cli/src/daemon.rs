@@ -25,7 +25,7 @@ fn daemon_args() -> Vec<OsString> {
     std::env::args_os().skip(2).collect()
 }
 
-fn start_supervisor(id: &str, project: &Path, log: &Path) -> Result<u32, String> {
+fn start_supervisor(id: &str, project: &Path, log: &Path) -> Result<(u32, u64), String> {
     let exe =
         std::env::current_exe().map_err(|err| format!("cannot find agentbox binary: {err}"))?;
     let log = std::fs::OpenOptions::new()
@@ -64,7 +64,10 @@ fn start_supervisor(id: &str, project: &Path, log: &Path) -> Result<u32, String>
     let child = command
         .spawn()
         .map_err(|err| format!("cannot start daemon supervisor: {err}"))?;
-    Ok(child.id())
+    let pid = child.id();
+    let starttime = process_tree::start_time(pid)
+        .ok_or_else(|| "cannot record daemon supervisor identity".to_string())?;
+    Ok((pid, starttime))
 }
 
 /// Launch a daemonized Run and print its run id on stdout.
@@ -104,8 +107,8 @@ pub fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     if let Err(err) = run_state::write_status(&dir, &initial) {
         return crate::fail(&err);
     }
-    let pid = match start_supervisor(&id, &project, &dir.join("supervisor.log")) {
-        Ok(pid) => pid,
+    let (pid, starttime) = match start_supervisor(&id, &project, &dir.join("supervisor.log")) {
+        Ok(identity) => identity,
         Err(err) => return crate::fail(&err),
     };
 
@@ -127,10 +130,9 @@ pub fn run(flags: RunFlags, command: Vec<String>) -> i32 {
             }
         }
         if Instant::now() >= deadline {
-            for child in process_tree::descendant_pids(pid) {
-                process_tree::signal_tree(child, libc::SIGKILL);
+            if process_tree::process_alive(pid, starttime) {
+                process_tree::signal_tree(pid, libc::SIGKILL);
             }
-            process_tree::signal_tree(pid, libc::SIGKILL);
             return crate::fail("daemon supervisor did not become ready in time");
         }
         std::thread::sleep(Duration::from_millis(20));

@@ -45,4 +45,5 @@ cannot make it signal an unrelated tree.
   the PID's start time, and v1 does not reap old run directories.
 - The journal is append-only and unbounded in v1; rotation is a later ticket.
 - Multiple attaches are permitted. The journal is single-writer and
-  multi-reader; there is no exclusive-attach lock.
+  multi-reader; there is no exclusive-attach lock. Attached viewers are covered
+  by `crates/agentbox-cli/tests/attach_pty.rs`.

@@ -341,26 +341,34 @@ pub async fn attach(project: Option<PathBuf>, run: Option<String>) -> i32 {
     if let Err(err) = validate_project_root(&project) {
         return crate::fail(&err.to_string());
     }
-    let (_id, dir, status) = match run_state::resolve_run(&project, run) {
+    let (_id, dir, _initial_status) = match run_state::resolve_run(&project, run) {
         Ok(found) => found,
         Err(code) => return code,
     };
     let mut reader = JournalReader::new(journal::journal_path(&dir));
 
     if let Err(err) = enable_raw_mode() {
-        return crate::fail(&format!("cannot enable raw mode: {err}"));
+        eprintln!("agentbox: cannot enable raw mode: {err}");
+        return 1;
     }
     let _guard = TerminalGuard;
     if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
-        return crate::fail(&format!("cannot enter alternate screen: {err}"));
+        eprintln!("agentbox: cannot enter alternate screen: {err}");
+        return 1;
     }
     let mut terminal = match Terminal::new(CrosstermBackend::new(io::stdout())) {
         Ok(terminal) => terminal,
-        Err(err) => return crate::fail(&format!("cannot create terminal: {err}")),
+        Err(err) => {
+            eprintln!("agentbox: cannot create terminal: {err}");
+            return 1;
+        }
     };
 
     let mut app = App::default();
     for record in violations::read_tail(Some(20)).unwrap_or_default() {
+        if record.get("project").and_then(|value| value.as_str()) != project.to_str() {
+            continue;
+        }
         let kind = record
             .get("kind")
             .and_then(|value| value.as_str())
@@ -436,15 +444,22 @@ pub async fn attach(project: Option<PathBuf>, run: Option<String>) -> i32 {
         }
         if let Err(err) = terminal.draw(|frame| draw(frame, &app)) {
             eprintln!("agentbox: cannot draw TUI: {err}");
-            return 125;
+            return 1;
         }
         if finished {
             break;
         }
-        if matches!(
-            status.state.as_str(),
-            "exited" | "failed" | "stopped" | "forced-stop"
-        ) {
+        // Stop is published in the status file without a journal event, so the
+        // viewer must re-read it rather than rely on the status captured at start.
+        let stopped = run_state::read_status(&dir)
+            .map(|status| {
+                matches!(
+                    status.state.as_str(),
+                    "exited" | "failed" | "stopped" | "forced-stop"
+                )
+            })
+            .unwrap_or(false);
+        if stopped {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

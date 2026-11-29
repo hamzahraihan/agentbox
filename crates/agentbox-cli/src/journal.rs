@@ -35,7 +35,7 @@ pub fn append_line(file: &mut File, event: &EventEnvelope) -> Result<(), String>
 pub struct JournalReader {
     path: PathBuf,
     offset: u64,
-    pending: String,
+    pending: Vec<u8>,
 }
 
 impl JournalReader {
@@ -44,7 +44,7 @@ impl JournalReader {
         Self {
             path,
             offset: 0,
-            pending: String::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -69,17 +69,29 @@ impl JournalReader {
         file.read_to_end(&mut chunk)
             .map_err(|err| format!("cannot read daemon event journal: {err}"))?;
         self.offset += chunk.len() as u64;
-        self.pending.push_str(&String::from_utf8_lossy(&chunk));
+        self.pending.extend_from_slice(&chunk);
 
         let mut events = Vec::new();
-        while let Some(end) = self.pending.find('\n') {
-            let line: String = self.pending.drain(..=end).collect();
-            let line = line.trim_end_matches('\n');
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+            let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let event: EventEnvelope = serde_json::from_str(line)
-                .map_err(|err| format!("invalid daemon event record: {err}"))?;
+            let event: EventEnvelope = match serde_json::from_str(line) {
+                Ok(event) => event,
+                Err(err) => {
+                    eprintln!("agentbox: skipping malformed daemon event record: {err}");
+                    continue;
+                }
+            };
+            if event.version != 1 {
+                return Err(format!(
+                    "unsupported daemon event version {}; only version 1 is supported",
+                    event.version
+                ));
+            }
             events.push(event);
         }
         Ok(events)

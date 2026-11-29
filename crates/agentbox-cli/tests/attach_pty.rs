@@ -234,6 +234,40 @@ fn attach_on_finished_run_replays_and_returns_zero() {
 }
 
 #[test]
+fn attach_exits_when_the_daemon_is_stopped() {
+    let fixture = Fixture::new();
+    let token = unique_token("STOPPED");
+    let (id, _dir, _guard) = start_daemon(
+        &fixture,
+        &token,
+        &["sh", "-c", "echo DAEMON-LIVE; sleep 60"],
+    );
+    let mut session = AttachSession::start(&fixture, &id, "stopped");
+    assert!(
+        session.wait_text("DAEMON-LIVE"),
+        "attach must show the running daemon's output"
+    );
+    let output = fixture
+        .agentbox()
+        .args(["stop", "--project"])
+        .arg(&fixture.project)
+        .args(["--run", &id])
+        .output()
+        .expect("stop the daemon while attached");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        session.wait_exit(),
+        0,
+        "attach must exit when the daemon's status becomes terminal"
+    );
+}
+
+#[test]
 fn attach_denial_does_not_restart_the_daemon() {
     let fixture = Fixture::new();
     let token = unique_token("DENIED");

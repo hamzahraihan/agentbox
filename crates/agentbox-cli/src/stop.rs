@@ -87,8 +87,10 @@ pub fn run(project: Option<PathBuf>, id: Option<String>) -> i32 {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // The supervisor did not acknowledge the request. Verify its identity
-    // before escalating so a reused PID cannot make us kill an unrelated tree.
+    // The supervisor did not acknowledge the request. Verify each recorded
+    // identity before signalling so a reused PID cannot make us kill an
+    // unrelated tree. The root can outlive a killed supervisor, so it must be
+    // handled independently of the supervisor's own liveness.
     let mut status = match run_state::read_status(&dir) {
         Ok(status) => status,
         Err(err) => {
@@ -96,13 +98,13 @@ pub fn run(project: Option<PathBuf>, id: Option<String>) -> i32 {
             return 1;
         }
     };
+    if let (Some(root), Some(root_starttime)) = (status.root_pid, status.root_starttime) {
+        if process_tree::process_alive(root, root_starttime) {
+            process_tree::signal_tree(root, libc::SIGKILL);
+        }
+    }
     if let (Some(pid), Some(starttime)) = (status.supervisor_pid, status.supervisor_starttime) {
         if process_tree::process_alive(pid, starttime) {
-            if let (Some(root), Some(root_starttime)) = (status.root_pid, status.root_starttime) {
-                if process_tree::process_alive(root, root_starttime) {
-                    process_tree::signal_tree(root, libc::SIGKILL);
-                }
-            }
             process_tree::signal_tree(pid, libc::SIGKILL);
         }
     }

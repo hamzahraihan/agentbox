@@ -67,11 +67,13 @@ agent. The guarantees are exercised in
 
 A daemonized Run stores its status and event journal under
 `$HOME/.local/share/agentbox/runs/`, outside the Project folder, so the sandboxed
-child cannot rewrite its own history. `attach` only replays that journal and is
-read-only: it cannot approve a one-Run policy opt-out for a Run it does not own.
-The Landlock-only backend has no PID namespace, so `stop` kills descendants by
-walking `/proc` rather than relying on namespace teardown; `stop` verifies that
-no descendant survives before it exits 0.
+child cannot rewrite its own history
+(`crates/agentbox-cli/tests/daemon.rs`). `attach` only replays that journal and
+is read-only: it cannot approve a one-Run policy opt-out for a Run it does not
+own (`crates/agentbox-cli/tests/attach_pty.rs`). The Landlock-only backend has
+no PID namespace, so `stop` kills descendants by walking `/proc` rather than
+relying on namespace teardown; `stop` verifies that no descendant survives
+before it exits 0 (`crates/agentbox-cli/tests/stop.rs`).
 
 Any documentation that says "secure" or "isolated" must link to this section.
 

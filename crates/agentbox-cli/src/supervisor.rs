@@ -136,11 +136,20 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
         if run_state::stop_requested(&dir) {
             run_task.abort();
             let root = status.root_pid.or_else(|| run_root(supervisor));
-            if let Some(root) = root {
-                process_tree::signal_tree(root, libc::SIGKILL);
+            let root_start = status
+                .root_starttime
+                .or_else(|| root.and_then(process_tree::start_time));
+            if let (Some(root), Some(start)) = (root, root_start) {
+                if process_tree::process_alive(root, start) {
+                    process_tree::signal_tree(root, libc::SIGKILL);
+                }
             }
             for pid in process_tree::descendant_pids(supervisor) {
-                process_tree::signal_tree(pid, libc::SIGKILL);
+                if let Some(start) = process_tree::start_time(pid) {
+                    if process_tree::process_alive(pid, start) {
+                        process_tree::signal_tree(pid, libc::SIGKILL);
+                    }
+                }
             }
             let _ = run_task.await;
             let _ = (&mut writer).await;

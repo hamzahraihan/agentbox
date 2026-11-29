@@ -93,6 +93,40 @@ fn attach_corrupt_metadata_returns_125() {
 }
 
 #[test]
+fn attach_rejects_an_unknown_event_version() {
+    let fixture = Fixture::new();
+    let id = "20000000000000000000-4";
+    let project = fixture.project.canonicalize().expect("canonical project");
+    let dir = daemon_state_dir(&fixture.home, &project, id);
+    std::fs::create_dir_all(&dir).expect("create fake state dir");
+    let value = serde_json::json!({
+        "state": "exited",
+        "run_id": id,
+        "project": project.to_string_lossy(),
+        "started_at": 0,
+        "supervisor_pid": 1,
+        "supervisor_starttime": 0,
+        "root_pid": null,
+        "root_starttime": null,
+        "command": [],
+        "exit_code": 0,
+        "error": null,
+        "finished_at": 0,
+    });
+    std::fs::write(
+        dir.join("status.json"),
+        serde_json::to_string(&value).expect("serialize status"),
+    )
+    .expect("write status");
+    std::fs::write(
+        dir.join("journal.jsonl"),
+        "{\"version\":2,\"type\":\"started\",\"command\":[]}\n",
+    )
+    .expect("write unknown-version event");
+    assert_eq!(attach_exit(&fixture, id), 1);
+}
+
+#[test]
 fn ordinary_run_still_leaves_no_orphans_after_daemon_feature() {
     assert!(
         std::fs::read_dir("/proc").is_ok(),
