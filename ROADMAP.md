@@ -59,17 +59,21 @@ These are the parts that translate to a lightweight design.
   expose it inside through a Unix socket. With the network namespace on, that
   socket is the agent's only route out, so ignoring `HTTPS_PROXY` gains nothing.
   Filter by hostname from the CONNECT request. No TLS interception needed.
-- Remaining: general allow/denylists and credential injection in issue #10.
+- Credential-proxy slice (done in #10): general allow/denylists and credential
+  injection through the same sole-route proxy.
 
-### 2. Credential injection (M)
+### 2. Credential injection (done in #10)
 
-- The real API key lives only in the proxy, outside the sandbox.
+- The real API key lives only in the host config and proxy, outside the sandbox.
 - The agent gets a placeholder key and a base URL pointing at the proxy. The
   proxy adds the real credential for configured upstream hosts.
-- Result: even a fully compromised or prompt-injected agent cannot read the
-  key, because it never has it.
-- Limit: only works for agents and models with a configurable base URL.
-  Document that honestly.
+- Result: the child never holds the real key, so a compromised or prompt-injected
+  agent cannot read it from its environment or filesystem.
+- Limit: only works for agents and models with a configurable base URL. Agents
+  without one get no injected key.
+- Limit: credentials are injected only into absolute-form HTTP requests through
+  the proxy. TLS is not intercepted, so for HTTPS endpoints the proxy filters
+  CONNECT by hostname but cannot inject credentials.
 
 ### 3. Disposable, resettable sessions (done)
 
@@ -82,17 +86,22 @@ These are the parts that translate to a lightweight design.
 - Overlay mode is done: the agent works on a copy, you review the diff with
   `agentbox diff`, then `agentbox apply` merges it back.
 
-### 4. Agent presets (S)
+### 4. Agent presets (done in #8)
 
-- `agentbox run --agent <name> -- ...` with bundled policies for common
-  agents (Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider and similar).
-- Each preset lists the read paths, config directories, and network hosts that
-  agent legitimately needs.
+- `agentbox run --agent <name> -- ...` and `agentbox tui --agent <name> -- ...`
+  with built-in presets for `claude-code`, `codex-cli`, `gemini-cli`, `opencode`
+  and `aider`.
+- Each preset names only the read paths and hostname allowlist entries that the
+  agent needs. It never grants writes outside the project, carries credentials,
+  or inherits real credentials. Agent configuration writes go to the
+  sandbox-local HOME.
 
-### 5. Stack templates (S)
+### 5. Stack templates (done in #8)
 
-- Ready policies for Python, Node, Rust, and Go projects, so common toolchains
-  work without hand-tuning.
+- Built-in templates for `python`, `node`, `rust` and `go` projects, naming the
+  read paths and hosts those toolchains need without hand-tuning.
+- Templates add no writes outside the project and no credentials. They sit below
+  the config file in policy precedence.
 
 ## P2: agentbox's own additions (weeks 5 to 7)
 
@@ -133,6 +142,6 @@ These are the parts that translate to a lightweight design.
 | M1 | P0 core, bwrap backend, headless run |
 | M2 | Landlock backend, limits, protected paths, WSL guard, `doctor` |
 | M3 | Hostile test suite, benchmarks, first release |
-| M4 | Network modes done; credential proxy (#10) pending |
-| M5 | Apply (done), presets, templates |
+| M4 | Network modes done; credential proxy (#10) done |
+| M5 | Apply (done), presets and templates (done in #8) |
 | M6 | Diff review, budget guards, TUI |

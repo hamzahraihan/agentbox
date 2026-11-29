@@ -3,7 +3,8 @@
 Runs a command in a restricted environment so it can only change the project
 folder it was started in. This release implements the headless Run with layered
 [bubblewrap][bwrap] and Landlock isolation, a Policy file, protected paths, the
-WSL `/mnt` guard, snapshots and undo (issues #2 to #4 and #6).
+WSL `/mnt` guard, snapshots and undo (issues #2 to #4 and #6), the credential
+proxy (issue #10), and built-in agent presets and stack templates (issue #8).
 
 **This is process-level isolation, not a microVM.** Read the
 [threat model](AGENTS.md#3-threat-model) before relying on it. The guarantees
@@ -23,7 +24,7 @@ cargo build --release -p agentbox-cli
 ## Usage
 
 ```sh
-agentbox run --project <dir> [--overlay] -- <command...>
+agentbox run --project <dir> [--overlay] [--agent <name>] [--stack <name>] -- <command...>
 agentbox diff --project <dir> [--overlay <run-id>|latest]
 agentbox apply --project <dir> [--overlay <run-id>|latest]
 agentbox doctor
@@ -37,7 +38,9 @@ agentbox undo --project <dir> [--snapshot <run-id>|latest]
 |---|---|---|
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--overlay` | off | Run against a plain copy of the project folder; the live project folder is unchanged |
-| `--net <on\|off\|install>` | `off` | Network namespace is isolated by default; `on` gives full host access; `install` allows only fixed package-registry hosts through an enforcing proxy for the whole Run |
+| `--agent <name>` | none | Apply a built-in agent preset; see [Presets and stack templates](#presets-and-stack-templates) |
+| `--stack <name>` | none | Apply a built-in stack template; see [Presets and stack templates](#presets-and-stack-templates) |
+| `--net <off\|on\|install\|proxy>` | `off` | Network namespace is isolated by default; `on` gives full host access; `install` allows only fixed package-registry hosts through an enforcing proxy; `proxy` applies a configurable hostname allow/denylist and injects credentials through the sole-route proxy |
 | `--timeout <seconds>` | 600 | Kill the run and its whole process tree at the wall-clock deadline |
 | `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
 | `--best-effort` / `--no-best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
@@ -72,7 +75,8 @@ not enforce.
 Landlock ABI, and whether WSL was detected.
 
 `agentbox tui --project <dir> [flags] -- <command...>` starts a Run and shows
-live Runs, Violations and Limit hits. `q` or `Esc` quits the view.
+live Runs, Violations and Limit hits. It accepts the same flags as `run`,
+including `--agent` and `--stack`. `q` or `Esc` quits the view.
 
 When the TUI reports a hidden `.env*` denial, it stops the denied Run and asks
 for confirmation. The prompt names the one-Run Policy change
@@ -109,13 +113,13 @@ max_files_changed = 100
 max_processes_spawned = 64
 ```
 
-`net` accepts `off`, `on` or `install`; `install` is fixed for the Run and is
-refused unless bubblewrap can isolate the network.
+`net` accepts `off`, `on`, `install` or `proxy`; `install` and `proxy` are fixed
+for the Run and are refused unless bubblewrap can isolate the network.
 
-Layers apply from weakest to strongest: built-in defaults, then the config
-file, then CLI flags. A config path named with `--config` must exist and must be
-outside the project folder, so the sandboxed command cannot edit its own rules.
-Stack templates and Presets will sit below the config file when they land
+Layers apply from weakest to strongest: built-in defaults, then the stack
+template, then the agent preset, then the config file, then CLI flags. A config
+path named with `--config` must exist and must be outside the project folder, so
+the sandboxed command cannot edit its own rules
 ([ADR 0011](docs/adr/0011-policy-layer-precedence.md)).
 
 ## Isolation applied to a Run
@@ -129,6 +133,10 @@ Stack templates and Presets will sit below the config file when they land
   the sandbox `HOME`, and a host-side proxy exports that socket. The proxy
   allows only fixed npm, PyPI and crates.io hosts and denies arbitrary hosts.
   It injects no credentials. A Landlock-only Run is refused with exit 125.
+- `--net proxy` keeps the Run on the same loopback-only sole-route proxy, but
+  uses the configurable allow/denylist and credentials from the config file. It
+  requires bubblewrap and fails closed without it. See
+  [Credential proxy](#credential-proxy).
 - Empty child environment plus `PATH`, a sandbox-local `HOME`, `LANG` and
   `TERM`. Inherited API keys are not passed through.
 - Read-only root filesystem with only the canonicalized project folder and the
@@ -152,9 +160,6 @@ Stack templates and Presets will sit below the config file when they land
   10 MiB and stops the run when the files-changed or process budgets are
   exceeded. Each hit emits a `limit_hit` event and exits 123.
 
-Hostname filtering arrives with the Credential proxy in issue #10; that general
-allow/denylist filtering applies beyond Install mode's fixed registry allowlist.
-
 A Landlock-only Run applies the same mount protections through the helper's
 private user/mount namespace, then drops all capabilities so the command cannot
 unmount them. It does not get a writable `/tmp`, or network/PID namespaces;
@@ -163,6 +168,50 @@ unmount them. It does not get a writable `/tmp`, or network/PID namespaces;
 agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
 agentbox is killed with `SIGKILL`. Opting out with `--allow-dotenv` or
 `--allow-mnt` (or the matching config keys) is always reported on stderr.
+
+## Credential proxy
+
+`agentbox run --project <dir> --net proxy -- <command...>` adds general hostname
+filtering and credential injection to the sole-route proxy described above. It
+requires bubblewrap and fails closed without it. The network namespace stays
+isolated: the child reaches only a loopback forwarder that relays to a
+host-side proxy, which is the only route out. Ignoring `HTTPS_PROXY` cannot
+bypass the filter. This is process-level isolation, not a microVM; see the
+[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+
+Config lives outside the project at `~/.config/agentbox/config.toml`, or at the
+path named by `--config`, so the child cannot edit its own rules.
+
+```toml
+[proxy]
+allow = ["api.example.com"]
+deny = ["bad.example.com"]
+
+[credentials.MY_API_KEY]
+host = "api.example.com"
+header = "Authorization"
+value = "real-secret"
+base_url_env = "MY_BASE_URL"
+```
+
+The real key stays in the host config and proxy. The child environment gets
+`MY_API_KEY=agentbox-placeholder`, `AGENTBOX_PROXY_BASE_URL`, and `MY_BASE_URL`
+when `base_url_env` is set. The proxy injects the real credential only into
+absolute-form HTTP requests through it. CONNECT tunnels are filtered by
+hostname but are not intercepted or modified.
+
+Limits:
+
+- Filtering is exact hostname matching. IP literals are not supported, and
+  `deny` wins over `allow`.
+- TLS is not intercepted. For HTTPS endpoints the proxy filters CONNECT by
+  hostname but cannot inject credentials. Only agents with a configurable base
+  URL can use credential injection; agents without one get no injected key.
+- A host you allow can still receive data from the agent. The proxy does not
+  defend against exfiltration to an allowed destination.
+- Install mode (`--net install`) keeps its fixed registry allowlist and injects
+  no credentials. General allow/denylists and credentials belong to proxy mode
+  only ([ADR 0018](docs/adr/0018-credential-proxy.md)).
 
 ## Snapshots and undo
 
@@ -238,8 +287,32 @@ it refuses with exit 125 and names the path. Its exit codes are 0 for success,
 2 for a conflict or no overlay, 125 for a refused project root, bad metadata,
 or a protected change, and 1 for an I/O failure.
 
-Not included yet: Presets and Stack templates. See
-[ROADMAP.md](ROADMAP.md) for the order in which those land.
+## Presets and stack templates
+
+`--agent <name>` selects a built-in agent preset: `claude-code`, `codex-cli`,
+`gemini-cli`, `opencode` or `aider`. `--stack <name>` selects a built-in stack
+template: `python`, `node`, `rust` or `go`. Both flags work on `run` and `tui`.
+
+A preset or template adds only read paths and hostname allowlist entries. Those
+system reads were already allowed under a strict Run; a preset or template names
+the paths and hosts an agent or toolchain needs. It never grants writes outside
+the project folder, never carries credentials, and never inherits real
+credentials. Agent configuration writes go to the sandbox-local `HOME`
+([ADR 0006](docs/adr/0006-presets-read-and-host-only.md)).
+
+Layers apply in this order: built-in defaults, then the stack template, then the
+agent preset, then the config file, then CLI flags. In `--net proxy`, a
+`[proxy] allow` list in the config file replaces the hosts named by a preset or
+stack; those hosts are used when the list is absent. Install mode keeps its
+fixed registry allowlist.
+
+```toml
+[proxy]
+allow = ["api.example.com"] # replaces preset and stack hosts in --net proxy
+```
+
+This is process-level isolation, not a microVM; see the
+[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
 
 ## JSON events
 
@@ -287,8 +360,10 @@ The tests drive the built binary against throwaway directories with a fake
   `tests/escape_net.rs`, `tests/escape_protected.rs`, `tests/escape_dotenv.rs`,
   `tests/escape_mnt.rs`, `tests/escape_landlock.rs`, `tests/escape_fs.rs`,
   `tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs`,
-  `tests/fail_closed.rs` and `tests/install_net.rs`. The Install-mode test
-  serves its fake registry from a loopback listener.
+  `tests/fail_closed.rs`, `tests/install_net.rs` and
+  `tests/credential_proxy.rs`. The Install-mode test serves its fake registry
+  from a loopback listener; the credential-proxy test covers hostname filtering
+  and injection through the same loopback route.
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
 - Limits and budgets: `tests/limits.rs`.

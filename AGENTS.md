@@ -48,6 +48,17 @@ Two frontends share one core:
   tamper-proof but readable, and `.env*` files are never captured.
 - Data exfiltration when the user explicitly enables network access.
 
+In `--net proxy` mode the network namespace stays isolated and a host-side proxy
+reached through a loopback forwarder is the only route out, so ignoring
+`HTTPS_PROXY` cannot bypass the filter. The real credential stays in the host
+config and proxy; the child gets only a placeholder and a base URL. The proxy
+injects credentials only into absolute-form HTTP requests through it, and
+filters CONNECT tunnels by hostname without intercepting TLS, so HTTPS requests
+get no injected credential. Filtering is exact hostname matching with no IP
+literals and deny wins. A host the user allows can still receive data from the
+agent. The guarantees are exercised in
+`crates/agentbox-cli/tests/credential_proxy.rs`.
+
 Any documentation that says "secure" or "isolated" must link to this section.
 
 ## 4. Environment

@@ -45,16 +45,27 @@ The command that lists the files an overlay changed, marking protected and suspi
 _Avoid_: changelog, status
 
 **Credential proxy**:
-An out-of-sandbox service that supplies real credentials to a run's outbound requests.
-Full hostname allow/denylists and credential injection remain in issue #10; Install mode uses a fixed, minimal registry proxy that carries no credentials.
+An out-of-sandbox service that is the sole route out of an isolated network namespace in `--net proxy` mode.
+It filters by exact hostname (no IP literals, deny wins) and injects configured credentials only into absolute-form HTTP requests through it.
+CONNECT tunnels are filtered by hostname but not intercepted, so HTTPS requests get no injected credential.
+The child holds only a placeholder key and a base URL; the real key stays in the host config and proxy.
+Install mode uses a fixed, minimal registry proxy that carries no credentials.
+See the [threat model](AGENTS.md#3-threat-model) for what is and is not defended.
 _Avoid_: secret broker, token injector
 
 **Preset**:
-A bundled policy for a specific coding agent, adding read paths and hosts.
+A built-in policy for a specific coding agent, selected with `--agent`.
+The built-in names are `claude-code`, `codex-cli`, `gemini-cli`, `opencode` and `aider`.
+It adds only read paths and hostname allowlist entries, never writes outside the project or credentials.
+Agent configuration writes go to the sandbox-local HOME.
+System reads were already allowed in a strict Run; a preset just names the paths and hosts that agent needs.
 _Avoid_: agent profile, agent configuration
 
 **Stack template**:
-A bundled policy for a project toolchain.
+A built-in policy for a project toolchain, selected with `--stack`.
+The built-in names are `python`, `node`, `rust` and `go`.
+It adds only read paths and hostname allowlist entries, never writes outside the project or credentials.
+It applies above the built-in defaults and below the agent preset, config file and CLI flags.
 _Avoid_: language profile
 
 **Budget guard**:
