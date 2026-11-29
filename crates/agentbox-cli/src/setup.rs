@@ -82,6 +82,60 @@ impl Drop for PreparedRun {
     }
 }
 
+/// Validate a Run request without owning any process or filesystem state.
+///
+/// A `daemon` caller uses this before detaching; `prepare` stays in the
+/// supervisor so the supervisor owns the filtered view and its watchdog.
+pub fn validate(flags: &RunFlags) -> Result<(PathBuf, Vec<String>), String> {
+    let project = flags.project.clone().unwrap_or_else(|| PathBuf::from("."));
+    let best_effort = if flags.no_best_effort {
+        Some(false)
+    } else if flags.best_effort {
+        Some(true)
+    } else {
+        None
+    };
+    let overrides = CliOverrides {
+        net: flags.net.clone(),
+        timeout: flags.timeout,
+        backend: flags.backend.clone(),
+        best_effort,
+        allow_dotenv: flags.allow_dotenv.then_some(true),
+        allow_mnt: flags.allow_mnt.then_some(true),
+        memory_limit: flags.memory_limit,
+        cpu_limit: flags.cpu_limit,
+        process_limit: flags.process_limit,
+        file_size_limit: flags.file_size_limit,
+        output_size_limit: flags.output_size_limit,
+        max_files_changed: flags.max_files_changed,
+        max_processes_spawned: flags.max_processes_spawned,
+        agent: flags.agent.clone(),
+        stack: flags.stack.clone(),
+    };
+    let (settings, notices) =
+        resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;
+    let policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
+    let enforced = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
+    if matches!(settings.network, NetworkMode::Install | NetworkMode::Proxy)
+        && !enforced.layers.contains(&BackendKind::Bubblewrap)
+    {
+        return Err(
+            "--net install/proxy requires the bubblewrap network namespace; landlock alone cannot isolate the network"
+                .to_string(),
+        );
+    }
+    let global_root = canonical_snapshots_root()?;
+    let retention_root = project_snapshots_dir(&policy.project)?;
+    if global_root.starts_with(&policy.project) || retention_root.starts_with(&policy.project) {
+        return Err(format!(
+            "snapshot directory {} resolves inside the project {}; refusing to run",
+            retention_root.display(),
+            policy.project.display()
+        ));
+    }
+    Ok((policy.project.clone(), notices))
+}
+
 /// Apply the Policy layers and mount the filtered view if required.
 pub fn prepare(
     flags: RunFlags,

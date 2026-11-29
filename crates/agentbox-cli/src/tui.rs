@@ -1,6 +1,7 @@
 //! Live TUI view of a Run, driven by the same Event channel as `run`.
 
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{poll, read, Event as TermEvent, KeyCode, KeyEventKind};
@@ -15,10 +16,13 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use agentbox_core::policy::validate_project_root;
 use agentbox_core::runner::RunOutcome;
-use agentbox_core::{CoreError, Event};
+use agentbox_core::{CoreError, Event, EventEnvelope};
 
 use crate::display::strip_escapes;
+use crate::journal::{self, JournalReader};
+use crate::run_state;
 use crate::setup::{self, RunFlags};
 use crate::violations;
 
@@ -318,6 +322,134 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     } else {
         final_code.unwrap_or(0)
     }
+}
+
+/// Attach the TUI to a daemonized Run by replaying and tailing its journal.
+///
+/// An attached viewer is read-only: it never prepares a policy, runs a child,
+/// kills a process tree or writes the violation log. Replaying a denial cannot
+/// approve a one-Run opt-out, because only the supervisor owns that Run.
+pub async fn attach(project: Option<PathBuf>, run: Option<String>) -> i32 {
+    if !io::stdout().is_terminal() {
+        return crate::fail("attach requires a terminal on stdout");
+    }
+    let project = project.unwrap_or_else(|| PathBuf::from("."));
+    let project = match project.canonicalize() {
+        Ok(project) => project,
+        Err(err) => return crate::fail(&format!("cannot resolve project path: {err}")),
+    };
+    if let Err(err) = validate_project_root(&project) {
+        return crate::fail(&err.to_string());
+    }
+    let (_id, dir, status) = match run_state::resolve_run(&project, run) {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let mut reader = JournalReader::new(journal::journal_path(&dir));
+
+    if let Err(err) = enable_raw_mode() {
+        return crate::fail(&format!("cannot enable raw mode: {err}"));
+    }
+    let _guard = TerminalGuard;
+    if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+        return crate::fail(&format!("cannot enter alternate screen: {err}"));
+    }
+    let mut terminal = match Terminal::new(CrosstermBackend::new(io::stdout())) {
+        Ok(terminal) => terminal,
+        Err(err) => return crate::fail(&format!("cannot create terminal: {err}")),
+    };
+
+    let mut app = App::default();
+    for record in violations::read_tail(Some(20)).unwrap_or_default() {
+        let kind = record
+            .get("kind")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        app.violations.push(kind);
+    }
+
+    let mut finished = false;
+    loop {
+        if poll(Duration::from_millis(0)).unwrap_or(false) {
+            if let Ok(TermEvent::Key(key)) = read() {
+                if key.kind == KeyEventKind::Press {
+                    match decision_for(key.code, app.pending.is_some()) {
+                        Decision::Approve | Decision::Decline => {
+                            app.pending = None;
+                            app.runs
+                                .push("allow once declined (attach cannot approve)".to_string());
+                        }
+                        Decision::Quit => break,
+                        Decision::None => {}
+                    }
+                }
+            }
+        }
+
+        let incoming = match reader.next_events() {
+            Ok(events) => events,
+            Err(err) => {
+                eprintln!("agentbox: cannot read daemon event journal: {err}");
+                return 1;
+            }
+        };
+        for envelope in incoming {
+            let EventEnvelope { event, .. } = envelope;
+            match event {
+                Event::Started { command } => {
+                    let name = command.first().cloned().unwrap_or_default();
+                    app.runs.push(format!("started: {name}"));
+                }
+                Event::Stdout { text } | Event::Stderr { text } => {
+                    app.output.push_str(&strip_escapes(&text));
+                }
+                Event::LimitHit { kind } => {
+                    app.live.push(kind.clone());
+                    app.violations.push(kind);
+                }
+                Event::Denied {
+                    path,
+                    kind,
+                    policy_change,
+                } => {
+                    eprintln!(
+                        "agentbox: attach cannot approve a one-Run opt-out; stop and restart with --allow-dotenv"
+                    );
+                    let _ = io::stderr().flush();
+                    app.runs.push(
+                        "attach cannot approve a one-Run opt-out; stop and restart with --allow-dotenv"
+                            .to_string(),
+                    );
+                    app.pending = Some(Pending {
+                        path,
+                        kind,
+                        policy_change,
+                    });
+                }
+                Event::Exited { code, timed_out } => {
+                    app.runs
+                        .push(format!("exited: {code:?} timed_out={timed_out}"));
+                    finished = true;
+                }
+            }
+        }
+        if let Err(err) = terminal.draw(|frame| draw(frame, &app)) {
+            eprintln!("agentbox: cannot draw TUI: {err}");
+            return 125;
+        }
+        if finished {
+            break;
+        }
+        if matches!(
+            status.state.as_str(),
+            "exited" | "failed" | "stopped" | "forced-stop"
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    0
 }
 
 #[cfg(test)]

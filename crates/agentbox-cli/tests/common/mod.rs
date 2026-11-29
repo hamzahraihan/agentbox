@@ -128,6 +128,181 @@ pub fn poll_until<F: Fn() -> bool>(condition: F) -> bool {
     }
 }
 
+/// Poll with a caller-supplied deadline, for waits longer than [`POLL_DEADLINE`].
+pub fn poll_until_with<F: Fn() -> bool>(deadline: Duration, condition: F) -> bool {
+    let deadline = Instant::now() + deadline;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// PIDs whose cmdline contains a unique test token.
+pub fn processes_matching(token: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if String::from_utf8_lossy(&cmdline).contains(token) {
+            if let Ok(pid) = name.parse::<u32>() {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
+/// All descendants of a PID through `/proc`.
+pub fn descendant_pids(root: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        let Ok(tasks) = std::fs::read_dir(PathBuf::from(format!("/proc/{pid}/task"))) else {
+            continue;
+        };
+        let mut children = Vec::new();
+        for task in tasks.flatten() {
+            let Ok(contents) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for value in contents.split_whitespace() {
+                if let Ok(child) = value.parse::<u32>() {
+                    if child != root && !children.contains(&child) {
+                        children.push(child);
+                    }
+                }
+            }
+        }
+        for child in children {
+            if !found.contains(&child) {
+                found.push(child);
+                stack.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// Field 22 of `/proc/<pid>/stat`, used to prove a PID was not reused.
+pub fn start_time(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = text.rfind(')')? + 2;
+    text[after_comm..]
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+}
+
+/// A token unique to one test run, safe to embed in a child's cmdline.
+pub fn unique_token(label: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock must be after the epoch")
+        .as_nanos();
+    format!("ABX{label}{nanos}")
+}
+
+fn kill_pid(pid: u32) {
+    // SAFETY: pid came from /proc and kill only sends a signal.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+}
+
+/// Force-kill a test daemon tree so a failed assertion never leaks processes.
+pub fn force_kill_tree(pid: u32, token: &str) {
+    for child in descendant_pids(pid) {
+        kill_pid(child);
+    }
+    kill_pid(pid);
+    for holder in processes_matching(token) {
+        kill_pid(holder);
+    }
+}
+
+/// RAII cleanup for a daemonized Run in an integration test.
+pub struct DaemonGuard {
+    pid: Option<u32>,
+    token: String,
+}
+
+impl DaemonGuard {
+    pub fn new(token: &str) -> Self {
+        Self {
+            pid: None,
+            token: token.to_string(),
+        }
+    }
+
+    pub fn track(&mut self, pid: u32) {
+        self.pid = Some(pid);
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        match self.pid {
+            Some(pid) => force_kill_tree(pid, &self.token),
+            None => {
+                for holder in processes_matching(&self.token) {
+                    kill_pid(holder);
+                }
+            }
+        }
+    }
+}
+
+/// The same project key algorithm as `crates/agentbox-cli/src/data_dir.rs`.
+pub fn project_key(project: &Path) -> String {
+    let basename = project
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sanitized: String = basename
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let sanitized = if sanitized.is_empty() {
+        "project".to_string()
+    } else {
+        sanitized
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in project.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{sanitized}-{hash:016x}")
+}
+
+/// Resolve the on-disk state directory of one daemon Run.
+pub fn daemon_state_dir(home: &Path, canonical_project: &Path, id: &str) -> PathBuf {
+    home.join(".local/share/agentbox/runs")
+        .join(project_key(canonical_project))
+        .join(id)
+}
+
 /// Quote a path for a `sh -c` script.
 pub fn sh_quote(path: &Path) -> String {
     format!("'{}'", path.display())
@@ -149,6 +324,21 @@ pub fn apply(fixture: &Fixture) -> Output {
         .arg(&fixture.project)
         .output()
         .expect("run apply")
+}
+
+/// Parse the single run id printed by `agentbox daemon`.
+pub fn run_id_from_stdout(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 1, "daemon stdout must be one run id: {text:?}");
+    let id = lines[0];
+    let (nanos, pid) = id.split_once('-').expect("run id has a pid suffix");
+    assert_eq!(nanos.len(), 20, "run id starts with 20 digits: {id}");
+    assert!(nanos.bytes().all(|byte| byte.is_ascii_digit()), "{id}");
+    assert!(pid.bytes().all(|byte| byte.is_ascii_digit()), "{id}");
+    id.to_string()
 }
 
 /// The backend recorded in the newest snapshot for this fixture's project.

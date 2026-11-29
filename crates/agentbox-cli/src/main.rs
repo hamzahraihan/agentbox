@@ -1,10 +1,16 @@
 mod apply;
+mod daemon;
 mod data_dir;
 mod diff;
 mod display;
 mod forwarder;
 mod fuse_view;
+mod journal;
+mod process_tree;
+mod run_state;
 mod setup;
+mod stop;
+mod supervisor;
 mod tui;
 mod undo;
 mod violations;
@@ -71,6 +77,33 @@ enum Command {
         overlay: Option<String>,
     },
     Doctor,
+    Stop {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Attach {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Daemon {
+        #[command(flatten)]
+        flags: RunFlags,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    #[command(name = "__supervise", hide = true)]
+    Supervise {
+        #[arg(long)]
+        run_id: String,
+        #[command(flatten)]
+        flags: RunFlags,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
         #[arg(long)]
@@ -102,6 +135,14 @@ async fn main() {
         Command::Diff { project, overlay } => diff::run(project, overlay),
         Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
+        Command::Stop { project, run } => stop::run(project, run),
+        Command::Attach { project, run } => tui::attach(project, run).await,
+        Command::Daemon { flags, command } => daemon::run(flags, command),
+        Command::Supervise {
+            run_id,
+            flags,
+            command,
+        } => supervisor::run(run_id, flags, command).await,
         Command::Watchdog { mountpoint } => setup::watchdog(mountpoint),
         Command::Forwarder {
             socket,

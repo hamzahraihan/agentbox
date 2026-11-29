@@ -36,6 +36,18 @@ pub fn canonical_overlays_root() -> Result<PathBuf, String> {
     canonical_data_root("overlays", "overlay")
 }
 
+/// Resolve the canonical daemon-run root at `$HOME/.local/share/agentbox/runs`.
+///
+/// A daemon Run is host-side state, so it uses the same component-by-component
+/// `HOME` canonicalization as snapshots and overlays.
+///
+/// # Errors
+/// Returns a clear error when `HOME` is unset, empty, relative, or cannot be
+/// resolved.
+pub fn canonical_runs_root() -> Result<PathBuf, String> {
+    canonical_data_root("runs", "run")
+}
+
 fn canonical_data_root(leaf: &str, label: &str) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
@@ -122,4 +134,11 @@ pub fn project_overlays_dir(canonical_project: &Path) -> Result<PathBuf, String>
 /// Resolve the directory for one overlay run inside a project's overlay directory.
 pub fn overlay_run_dir(canonical_project: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(project_overlays_dir(canonical_project)?.join(id))
+}
+
+/// Resolve the state directory for one daemon Run.
+pub fn daemon_run_dir(canonical_project: &Path, id: &str) -> Result<PathBuf, String> {
+    Ok(canonical_runs_root()?
+        .join(project_key(canonical_project))
+        .join(id))
 }
