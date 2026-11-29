@@ -21,6 +21,9 @@ enforces.
 - Interactive behavior that users drive through a terminal needs an automated
   PTY test. A disposable script outside the repository is evidence, not a
   regression guard.
+- Process-tree assertions through `/proc` must read every
+  `/proc/<pid>/task/<tid>/children` file, not just the leader thread's. Tokio
+  can spawn a child from a worker thread, so the leader's file misses it.
 
 ## Style
 
@@ -38,3 +41,5 @@ enforces.
 - Confirm that any new default is strict and that weakening one is explicit,
   logged, and covered by a test.
 - Verify that tests observe behavior through public interfaces, not internals.
+- A reader of a versioned stream must reject unknown versions; a long-lived
+  viewer must re-read mutable status instead of caching it at startup.

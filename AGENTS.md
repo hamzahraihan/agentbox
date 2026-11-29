@@ -106,9 +106,14 @@ The TUI is a subcommand in `agentbox-cli`, not a separate crate.
 
 Run `./scripts/check.sh` before every commit. The `.githooks/pre-commit`
 hook runs `./scripts/check-fast.sh` when enabled with
-`git config core.hooksPath .githooks`: formatting, clippy and unit tests only,
-so a flaky FUSE integration test cannot block a commit. `.github/workflows/check.yml`
-runs the full suite on push and pull requests.
+`git config core.hooksPath .githooks`: formatting, a process-signal guard,
+clippy and unit tests only, so a flaky FUSE integration test cannot block a
+commit. `.github/workflows/check.yml` runs the full suite on push and pull
+requests.
+
+Run commits from WSL: `wsl.exe -d Ubuntu-24.04 -- bash -lc 'cd "$HOME/projects/agentbox" && git commit ...'`.
+Invoking the hook through PowerShell on the UNC path uses the Windows linker
+and fails to compile build scripts.
 
 ```bash
 ./scripts/check-fast.sh

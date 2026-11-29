@@ -71,20 +71,7 @@ fn decision_for(key: KeyCode, has_pending: bool) -> Decision {
 }
 
 fn kill_current_run() -> Result<(), String> {
-    let me = std::process::id();
-    for pid in agentbox_core::limits::descendant_pids(me) {
-        if pid == me {
-            continue;
-        }
-        // SAFETY: pid came from /proc and is a descendant of this process;
-        // kill only sends a signal and never dereferences memory.
-        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("cannot kill denied Run process {pid}: {err}"));
-            }
-        }
-    }
+    crate::process_tree::signal_descendants(std::process::id(), libc::SIGKILL);
     Ok(())
 }
 

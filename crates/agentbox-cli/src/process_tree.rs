@@ -68,12 +68,22 @@ pub fn process_alive(pid: u32, expected_starttime: u64) -> bool {
     fields.get(19).and_then(|value| value.parse::<u64>().ok()) == Some(expected_starttime)
 }
 
-/// Send a signal to the whole subtree. The caller verifies the root's identity
-/// first; descendants are re-read immediately before signalling.
-pub fn signal_tree(root: u32, signal: i32) {
+/// Signal the descendants of a process without signalling the process itself,
+/// verifying each PID's recorded start time immediately before signalling.
+pub fn signal_descendants(root: u32, signal: i32) {
     for child in descendant_pids(root) {
-        kill(child, signal);
+        if let Some(starttime) = start_time(child) {
+            if process_alive(child, starttime) {
+                kill(child, signal);
+            }
+        }
     }
+}
+
+/// Send a signal to the whole subtree. The caller verifies the root's identity
+/// first; descendants are re-read and verified immediately before signalling.
+pub fn signal_tree(root: u32, signal: i32) {
+    signal_descendants(root, signal);
     kill(root, signal);
 }
 
