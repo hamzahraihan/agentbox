@@ -47,6 +47,12 @@ Two frontends share one core:
 - Reading snapshot contents by a sandboxed child in v1; snapshots are
   tamper-proof but readable, and `.env*` files are never captured.
 - Data exfiltration when the user explicitly enables network access.
+- Orphaned processes from an explicitly daemonized Run. `agentbox daemon` is the
+  only exception to no-orphans: a detached supervisor owns the Run until
+  `agentbox stop`. Ordinary Runs still kill their whole process tree. See
+  `crates/agentbox-cli/tests/daemon.rs`,
+  `crates/agentbox-cli/tests/stop.rs`, and
+  `crates/agentbox-cli/tests/daemon_cli.rs`.
 
 In `--net proxy` mode the network namespace stays isolated and a host-side proxy
 reached through a loopback forwarder is the only route out, so ignoring
@@ -58,6 +64,14 @@ get no injected credential. Filtering is exact hostname matching with no IP
 literals and deny wins. A host the user allows can still receive data from the
 agent. The guarantees are exercised in
 `crates/agentbox-cli/tests/credential_proxy.rs`.
+
+A daemonized Run stores its status and event journal under
+`$HOME/.local/share/agentbox/runs/`, outside the Project folder, so the sandboxed
+child cannot rewrite its own history. `attach` only replays that journal and is
+read-only: it cannot approve a one-Run policy opt-out for a Run it does not own.
+The Landlock-only backend has no PID namespace, so `stop` kills descendants by
+walking `/proc` rather than relying on namespace teardown; `stop` verifies that
+no descendant survives before it exits 0.
 
 Any documentation that says "secure" or "isolated" must link to this section.
 
@@ -160,6 +174,9 @@ agentbox doctor            # check kernel, Landlock ABI, bwrap, WSL exposure
 agentbox tui --project <dir> [flags] -- <command...>
 agentbox log --project <dir> [--tail] [--violations]
 agentbox undo --project <dir> [--snapshot <run-id>|latest]
+agentbox daemon --project <dir> [flags] -- <command...>
+agentbox attach --project <dir> [--run <run-id>|latest]
+agentbox stop --project <dir> [--run <run-id>|latest]
 ```
 
 - The child's stdout goes to stdout. agentbox's own messages go to stderr.
@@ -170,6 +187,10 @@ agentbox undo --project <dir> [--snapshot <run-id>|latest]
   README for the current mapping.
 - `undo` exit codes: `0` success, `2` no snapshot matched, `125` refused project
   root or invalid snapshot metadata, `1` I/O or restore failure.
+- `daemon` prints one run id on stdout after the supervisor is ready; the
+  child's output goes to the journal, not stdout. `attach` and `stop` use
+  `0` success, `2` no matching Run, `125` refused project or invalid metadata,
+  and `1` I/O failure.
 
 ## 12. Rules for AI agents working in this repo
 

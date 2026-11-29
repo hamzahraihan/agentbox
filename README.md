@@ -30,6 +30,9 @@ agentbox apply --project <dir> [--overlay <run-id>|latest]
 agentbox doctor
 agentbox log --project <dir> [--tail] [--violations]
 agentbox undo --project <dir> [--snapshot <run-id>|latest]
+agentbox daemon --project <dir> [flags] -- <command...>
+agentbox attach --project <dir> [--run <run-id>|latest]
+agentbox stop --project <dir> [--run <run-id>|latest]
 ```
 
 `run` flags:
@@ -66,6 +69,8 @@ stderr. The child's exit code is passed through; `123` means a limit or budget
 was hit, `124` means timeout, `125` means a setup or policy error such as a
 missing `bwrap`. `diff` and `apply` have their own exit codes, listed in
 [Overlay and apply](#overlay-and-apply); the run exit codes above are unchanged.
+`daemon`, `attach` and `stop` have their own codes, listed in
+[Daemon Runs, attach and stop](#daemon-runs-attach-and-stop).
 
 A required layer that cannot be applied is a setup error (exit 125) naming the
 missing protection. Explicitly selecting one layer prints what the other does
@@ -287,6 +292,43 @@ it refuses with exit 125 and names the path. Its exit codes are 0 for success,
 2 for a conflict or no overlay, 125 for a refused project root, bad metadata,
 or a protected change, and 1 for an I/O failure.
 
+## Daemon Runs, attach and stop
+
+`agentbox daemon --project <dir> [flags] -- <command...>` starts a Run under a
+detached supervisor. It accepts every `run` flag. Once the supervisor is ready,
+`daemon` prints one run id on stdout and exits; the child's output goes to the
+journal, not stdout. This is the only exception to the no-orphans rule: an
+ordinary `run` still kills its whole process tree when agentbox exits or the
+timeout hits. See the [threat model](AGENTS.md#3-threat-model) for the exact
+boundary; the surviving Run is exercised in `tests/daemon.rs` and ordinary-run
+cleanup in `tests/daemon_cli.rs`.
+
+State lives outside the project at
+`$HOME/.local/share/agentbox/runs/<project-key>/<run-id>/`. Each run directory
+holds `status.json` (state, supervisor and root pids, command, final exit code),
+`journal.jsonl` (versioned event envelopes) and `supervisor.log`. Status is
+written atomically through a temporary file and rename. The journal has a single
+writer, the supervisor; a reader ignores a trailing incomplete line. Each limit
+hit is appended once to the violation log.
+
+`agentbox attach --project <dir> [--run <run-id>|latest]` opens the TUI on that
+journal: it replays past events, then tails new ones until the Run exits or you
+press `q`/`Esc`. Without `--run`, it selects the newest active Run. Attach is
+read-only: it never starts a child, changes policy, kills processes or writes the
+violation log. A replayed denial explains that approval is impossible from
+attach; stop the daemon and start a fresh Run with `--allow-dotenv` if you want
+that one-Run opt-out.
+
+`agentbox stop --project <dir> [--run <run-id>|latest]` writes a stop marker.
+The supervisor acknowledges it, kills the child's process tree and publishes a
+terminal status. If the supervisor fails to acknowledge within five seconds,
+`stop` verifies the recorded PID's start time, kills the tree and writes a
+`forced-stop` status. It exits 0 only after no descendant survives; Landlock-only
+Runs are covered by walking `/proc`, because they have no PID namespace
+(`tests/stop.rs`). `daemon` exits 0 once launched; `attach` and `stop` use 0 for
+success, 2 when no Run matches, 125 for a refused project or invalid metadata,
+and 1 for I/O failure.
+
 ## Presets and stack templates
 
 `--agent <name>` selects a built-in agent preset: `claude-code`, `codex-cli`,
@@ -370,6 +412,10 @@ The tests drive the built binary against throwaway directories with a fake
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
 - TUI and one-Run opt-in: `tests/allow_once.rs` and `tests/allow_once_pty.rs`
   (the committed PTY test).
+- Daemon Runs, attach and stop: `tests/daemon.rs`, `tests/stop.rs`,
+  `tests/attach_pty.rs` (the committed PTY test) and `tests/daemon_cli.rs`. They
+  cover survival of CLI exit, journal replay, whole-tree stop on both backends,
+  read-only attach, and unchanged cleanup for ordinary Runs.
 - Normal work still functions: `tests/positive.rs` proves `git`, `python` and
   `cargo` work inside the project.
 - Snapshots and undo: `tests/undo_happy.rs`, `tests/snapshot_contents.rs`,

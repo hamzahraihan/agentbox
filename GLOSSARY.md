@@ -79,3 +79,29 @@ _Avoid_: permanent exception, silent retry
 **Install mode**:
 A Run-wide network mode that allows only fixed package-registry hosts through an enforcing sole-route proxy; arbitrary hosts are denied.
 _Avoid_: install session
+
+**Daemon run**:
+A Run explicitly started with `daemon`, owned by a detached supervisor so it survives CLI exit. It is the only exception to the no-orphans invariant and ends only when it finishes or `stop` is used.
+_Avoid_: background job, detached shell
+
+**Supervisor**:
+The host-side process that owns a daemon Run's filtered view, watchdog, event journal and process tree after the launching CLI exits.
+_Avoid_: daemon thread, helper process
+
+**Journal**:
+The append-only JSONL file of versioned events for one daemon Run. `attach` replays it and then tails it.
+_Avoid_: log file, history dump
+
+**Attach**:
+The read-only TUI view of a daemon Run. It cannot approve a policy opt-out for a Run it does not own.
+_Avoid_: connect, join session
+
+**Stop**:
+The command that requests termination of a daemon Run and verifies that no descendant survives before exiting 0.
+_Avoid_: kill, shutdown
+
+See the [threat model](AGENTS.md#3-threat-model) for the daemon no-orphans
+exception. Survival is covered by `crates/agentbox-cli/tests/daemon.rs`, tree
+termination by `crates/agentbox-cli/tests/stop.rs`, read-only attach by
+`crates/agentbox-cli/tests/attach_pty.rs`, and unchanged ordinary-run cleanup by
+`crates/agentbox-cli/tests/daemon_cli.rs`.

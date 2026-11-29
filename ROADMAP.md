@@ -115,7 +115,7 @@ These are the parts that translate to a lightweight design.
 | Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
 | Honeypot canaries | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Great demo against prompt injection. Detection is the hard part, so document its limits | M |
 | Output sanitization | Strip terminal escape sequences from child output before display | S |
-| Daemon mode + `attach` | Run headless, attach the TUI later, like tmux | L |
+| Daemon mode + `attach` (done in #13) | `daemon` starts a supervised Run that survives CLI exit; `attach` replays and tails its journal; `stop` kills the whole tree | L |
 
 ## P3: Stretch goals
 
@@ -144,4 +144,4 @@ These are the parts that translate to a lightweight design.
 | M3 | Hostile test suite, benchmarks, first release |
 | M4 | Network modes done; credential proxy (#10) done |
 | M5 | Apply (done), presets and templates (done in #8) |
-| M6 | Diff review, budget guards, TUI |
+| M6 | Diff review, budget guards, TUI, daemon/attach/stop (#13) |
