@@ -108,9 +108,9 @@ pub async fn run(
         snapshot::take(request)?;
     }
 
-    // Install mode needs the host-side proxy listening before the child starts.
+    // Proxy modes need the host-side proxy listening before the child starts.
     // The guard aborts the accept task and unlinks the socket on every exit path.
-    let _proxy_guard = if policy.network == NetworkMode::Install {
+    let _proxy_guard = if matches!(policy.network, NetworkMode::Install | NetworkMode::Proxy) {
         Some(crate::registry_proxy::start(policy)?)
     } else {
         None
@@ -261,7 +261,7 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
     let has_bwrap = plan.layers.contains(&BackendKind::Bubblewrap);
     let has_landlock = plan.layers.contains(&BackendKind::Landlock);
 
-    let command = if policy.network == NetworkMode::Install {
+    let command = if matches!(policy.network, NetworkMode::Install | NetworkMode::Proxy) {
         let exe = std::env::current_exe().map_err(CoreError::Io)?;
         let exe = exe.into_os_string().into_string().map_err(|_| {
             CoreError::Io(std::io::Error::new(
