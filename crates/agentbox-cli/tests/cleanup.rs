@@ -10,7 +10,7 @@ mod common;
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{poll_until, sh_quote, Fixture, TIMEOUT_EXIT};
+use common::{new_visible, poll_until, sh_quote, Fixture, TIMEOUT_EXIT};
 
 /// `/proc` is how the host sees every process; if it is unreadable the test
 /// cannot judge cleanup and must fail loudly rather than pass vacuously.
@@ -125,7 +125,7 @@ fn wait_for_mount(pid: u32, timeout: Duration) -> bool {
 /// The mountpoint name contains the agentbox PID, so a test can identify its
 /// own view without being confused by stale or concurrent views.
 fn view_mount_for(pid: u32) -> Option<String> {
-    let prefix = format!("/tmp/agentbox-view-{pid}-");
+    let prefix = format!("{}/agentbox-view-{pid}-", std::env::temp_dir().display());
     let contents = std::fs::read_to_string("/proc/self/mountinfo")
         .expect("/proc/self/mountinfo must be readable");
     contents.lines().find_map(|line| {
@@ -202,4 +202,97 @@ fn killing_the_run_kills_the_whole_process_tree() {
         "no process carrying the token may survive the killed run; still alive: {:?}",
         processes_matching(&token)
     );
+}
+
+fn spawn_backend_run(
+    fixture: &Fixture,
+    backend: &str,
+    extra: &[&str],
+    script_path: &std::path::Path,
+) -> std::process::Child {
+    fixture
+        .agentbox()
+        .args(["run", "--project"])
+        .arg(&fixture.project)
+        .args(["--backend", backend])
+        .args(extra)
+        .args(["--", "sh"])
+        .arg(script_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentbox")
+}
+
+fn token_loop_script(marker: &std::path::Path, token: &str) -> String {
+    format!(
+        "printf started > {marker}\n\
+         python3 -c 'import time; time.sleep(300)' {token} &\n\
+         while :; do sleep 1; done\n",
+        marker = sh_quote(marker),
+        token = token,
+    )
+}
+
+#[test]
+fn timeout_kills_the_whole_process_tree_on_each_explicit_backend() {
+    assert_proc_is_readable();
+    for backend in ["bubblewrap", "landlock"] {
+        let fixture = new_visible();
+        let token = unique_token();
+        let marker = fixture.path("marker.txt");
+        let script_path = fixture.path("loop.sh");
+        std::fs::write(&script_path, token_loop_script(&marker, &token))
+            .expect("write the loop script");
+
+        let mut child = spawn_backend_run(&fixture, backend, &["--timeout", "2"], &script_path);
+        assert!(
+            poll_until(|| !processes_matching(&token).is_empty()),
+            "{backend}: the long-lived grandchild must start before the timeout"
+        );
+        let status = child.wait().expect("wait for agentbox to exit");
+        assert_eq!(
+            status.code(),
+            Some(TIMEOUT_EXIT),
+            "{backend}: timeout must exit {TIMEOUT_EXIT}"
+        );
+        assert!(marker.exists(), "{backend}: the marker must survive");
+        assert!(
+            poll_until(|| processes_matching(&token).is_empty()),
+            "{backend}: no process carrying the token may survive the timeout"
+        );
+    }
+}
+
+#[test]
+fn killing_the_run_kills_the_whole_process_tree_on_each_explicit_backend() {
+    assert_proc_is_readable();
+    for backend in ["bubblewrap", "landlock"] {
+        let fixture = new_visible();
+        let token = unique_token();
+        let script_path = fixture.path("loop.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "python3 -c 'import time; time.sleep(300)' {token} &\nwhile :; do sleep 1; done\n"
+            ),
+        )
+        .expect("write the loop script");
+
+        let mut child = spawn_backend_run(&fixture, backend, &[], &script_path);
+        assert!(
+            poll_until(|| !processes_matching(&token).is_empty()),
+            "{backend}: the long-lived grandchild must start before the kill"
+        );
+        child.kill().expect("kill agentbox");
+        let status = child.wait().expect("wait for the killed agentbox");
+        assert!(
+            !status.success(),
+            "{backend}: a killed run must not succeed"
+        );
+        assert!(
+            poll_until(|| processes_matching(&token).is_empty()),
+            "{backend}: no process carrying the token may survive the killed run"
+        );
+    }
 }

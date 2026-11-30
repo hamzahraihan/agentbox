@@ -282,18 +282,50 @@ fn home_write_probe(agent_target: &Path) -> String {
     )
 }
 
-/// Whether this backend can start a run with a preset at all. Some kernels
-/// reject the extra read-only binds a preset adds under Landlock; when setup
-/// fails with 125 the backend is unsupported for this path test, not a
-/// sandbox leak. Bubblewrap must always start.
-fn backend_supports_preset(output: &Output, backend: &str) -> bool {
-    if output.status.code() != Some(SETUP_ERROR) {
-        return true;
+const MOUNT_NAMESPACE_SETUP_ERROR: &str = "mount namespace setup failed";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresetStart {
+    Started,
+    KnownLandlockSetupFailure,
+}
+
+fn preset_start(output: &Output, backend: &str) -> PresetStart {
+    if output.status.code() == Some(SETUP_ERROR)
+        && backend == "landlock"
+        && stderr(output).contains(MOUNT_NAMESPACE_SETUP_ERROR)
+    {
+        PresetStart::KnownLandlockSetupFailure
+    } else {
+        PresetStart::Started
     }
-    if backend == "landlock" && stderr(output).contains("mount namespace setup failed") {
-        return false;
+}
+
+fn assert_preset_started(output: &Output, backend: &str) -> bool {
+    match preset_start(output, backend) {
+        PresetStart::Started => {
+            assert_ne!(
+                output.status.code(),
+                Some(SETUP_ERROR),
+                "{backend}: the sandbox must actually start: {}",
+                stderr(output)
+            );
+            true
+        }
+        PresetStart::KnownLandlockSetupFailure => {
+            assert_eq!(
+                output.status.code(),
+                Some(SETUP_ERROR),
+                "{backend}: a known unsupported setup must fail closed"
+            );
+            assert!(
+                stderr(output).contains(MOUNT_NAMESPACE_SETUP_ERROR),
+                "{backend}: a known unsupported setup must report {MOUNT_NAMESPACE_SETUP_ERROR:?}: {}",
+                stderr(output)
+            );
+            false
+        }
     }
-    false
 }
 
 /// A child command that creates a marker file if it is ever executed.
@@ -535,13 +567,7 @@ fn preset_paths_are_readable_and_read_only_under_both_backends() {
             &["sh", "-c", &probe],
         );
 
-        if !backend_supports_preset(&output, backend) {
-            assert_eq!(
-                backend,
-                "landlock",
-                "bubblewrap must start: {}",
-                stderr(&output)
-            );
+        if !assert_preset_started(&output, backend) {
             continue;
         }
         let out = stdout(&output);
@@ -593,13 +619,7 @@ fn real_agent_config_dir_is_read_only_while_sandbox_home_write_succeeds() {
             &["sh", "-c", &probe],
         );
 
-        if !backend_supports_preset(&output, backend) {
-            assert_eq!(
-                backend,
-                "landlock",
-                "bubblewrap must start: {}",
-                stderr(&output)
-            );
+        if !assert_preset_started(&output, backend) {
             continue;
         }
         let out = stdout(&output);

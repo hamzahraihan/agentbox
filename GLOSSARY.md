@@ -1,6 +1,6 @@
 # Agentbox
 
-agentbox runs a command in a restricted environment so it can only change the project folder it was started in. This glossary defines the terms used in that design.
+agentbox runs a command in a restricted environment so it can only change the project folder it was started in. This glossary defines the terms used in that design. See the [threat model](AGENTS.md#3-threat-model) for the boundary and the hostile tests in `crates/agentbox-cli/tests/` for its evidence.
 
 ## Language
 

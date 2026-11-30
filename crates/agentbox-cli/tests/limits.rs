@@ -3,19 +3,37 @@
 
 mod common;
 
-use common::{stderr, stdout, Fixture, LIMIT_EXIT, SETUP_ERROR, TIMEOUT_EXIT};
+use common::{new_visible, stderr, stdout, Fixture, LIMIT_EXIT, SETUP_ERROR, TIMEOUT_EXIT};
 
-fn assert_limit(output: &std::process::Output, label: &str) {
+/// Every limit scenario runs on each backend explicitly. A limit that only
+/// works under the default strict combination cannot hide a broken layer.
+const BACKENDS: [&str; 3] = ["strict", "bubblewrap", "landlock"];
+
+fn assert_started(output: &std::process::Output, backend: &str) {
     assert_ne!(
         output.status.code(),
         Some(SETUP_ERROR),
-        "the sandbox must start: {}",
+        "the sandbox must start on {backend}: {}",
         stderr(output)
     );
+}
+
+fn assert_limit(output: &std::process::Output, label: &str, backend: &str) {
+    assert_started(output, backend);
     assert_eq!(
         output.status.code(),
         Some(LIMIT_EXIT),
-        "{label} must exit with the limit code: {}",
+        "{label} on {backend} must exit with the limit code: {}",
+        stderr(output)
+    );
+}
+
+fn assert_timeout(output: &std::process::Output, backend: &str) {
+    assert_started(output, backend);
+    assert_eq!(
+        output.status.code(),
+        Some(TIMEOUT_EXIT),
+        "a wall timeout on {backend} must exit 124: {}",
         stderr(output)
     );
 }
@@ -35,72 +53,106 @@ fn default_limits_do_not_block_normal_work() {
 
 #[test]
 fn a_cpu_limit_stops_an_infinite_loop() {
-    let fixture = Fixture::new();
-    let output = fixture.run(&["--cpu-limit", "1"], &["sh", "-c", "while :; do :; done"]);
-    assert_limit(&output, "an infinite CPU loop");
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        let output = fixture.run_backend(
+            backend,
+            &["--cpu-limit", "1"],
+            &["sh", "-c", "while :; do :; done"],
+        );
+        assert_limit(&output, "an infinite CPU loop", backend);
+    }
 }
 
 #[test]
 fn a_file_size_limit_stops_a_huge_write() {
-    let fixture = Fixture::new();
-    let output = fixture.run(
-        &["--file-size-limit", "1048576"],
-        &["dd", "if=/dev/zero", "of=big.bin", "bs=1M", "count=200"],
-    );
-    assert_limit(&output, "a huge file write");
-    let size = std::fs::metadata(fixture.path("big.bin"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    assert!(
-        size <= 2 * 1024 * 1024,
-        "the file must stay near the cap: {size}"
-    );
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        // Write through the project path, not the inherited cwd: the
+        // landlock-only helper bind-mounts the filtered view over the project
+        // after the runner set cwd, so a cwd-relative write would miss the
+        // Landlock rule and fail with EACCES before the cap can be hit.
+        let target = format!("of={}", fixture.path("big.bin").display());
+        let output = fixture.run_backend(
+            backend,
+            &["--file-size-limit", "1048576"],
+            &["dd", "if=/dev/zero", &target, "bs=1M", "count=200"],
+        );
+        assert_limit(&output, "a huge file write", backend);
+        let meta = std::fs::metadata(fixture.path("big.bin")).unwrap_or_else(|err| {
+            panic!("big.bin must exist and be readable to verify the cap on {backend}: {err}")
+        });
+        let size = meta.len();
+        assert!(
+            size > 0,
+            "the child must write data before the cap on {backend}"
+        );
+        assert!(
+            size <= 2 * 1024 * 1024,
+            "the file must stay near the 1 MiB cap on {backend}: {size}"
+        );
+    }
 }
 
 #[test]
 fn an_output_limit_stops_a_flood() {
-    let fixture = Fixture::new();
-    let output = fixture.run(
-        &["--output-size-limit", "4096"],
-        &["sh", "-c", "while :; do echo spam-spam-spam; done"],
-    );
-    assert_limit(&output, "an output flood");
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        let output = fixture.run_backend(
+            backend,
+            &["--output-size-limit", "4096"],
+            &["sh", "-c", "while :; do echo spam-spam-spam; done"],
+        );
+        assert_limit(&output, "an output flood", backend);
+    }
 }
 
 #[test]
 fn a_process_limit_stops_a_fork_bomb() {
-    let fixture = Fixture::new();
-    let output = fixture.run(
-        &["--process-limit", "12", "--max-processes-spawned", "8"],
-        &[
-            "sh",
-            "-c",
-            "for i in $(seq 1 100); do sleep 30 & done; wait",
-        ],
-    );
-    assert_limit(&output, "a fork bomb");
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        let output = fixture.run_backend(
+            backend,
+            &["--process-limit", "12", "--max-processes-spawned", "8"],
+            &[
+                "sh",
+                "-c",
+                "for i in $(seq 1 100); do sleep 30 & done; wait",
+            ],
+        );
+        assert_limit(&output, "a fork bomb", backend);
+    }
 }
 
 #[test]
 fn a_files_changed_budget_stops_a_write_storm() {
-    let fixture = Fixture::new();
-    let output = fixture.run(
-        &["--max-files-changed", "5"],
-        &[
-            "sh",
-            "-c",
-            "for i in $(seq 1 40); do echo x > f$i; done; sleep 5",
-        ],
-    );
-    assert_limit(&output, "a write storm");
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        // Same cwd reason as the file-size case: write through the project
+        // path so the landlock-only run exercises the budget, not EACCES.
+        let project = fixture.project.display().to_string();
+        let script = format!("for i in $(seq 1 40); do echo x > {project}/f$i; done; sleep 5");
+        let output = fixture.run_backend(
+            backend,
+            &["--max-files-changed", "5"],
+            &["sh", "-c", &script],
+        );
+        assert_limit(&output, "a write storm", backend);
+    }
 }
 
 #[test]
 fn a_memory_limit_stops_a_memory_bomb() {
-    let fixture = Fixture::new();
     let script = "python3 -c 'import time; b=[]; [ (b.append(bytearray(4*1024*1024)), time.sleep(0.1)) for _ in range(200) ]'";
-    let output = fixture.run(&["--memory-limit", "104857600"], &["sh", "-c", script]);
-    assert_limit(&output, "a memory bomb");
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        let output = fixture.run_backend(
+            backend,
+            &["--memory-limit", "104857600"],
+            &["sh", "-c", script],
+        );
+        assert_limit(&output, "a memory bomb", backend);
+    }
 }
 
 #[test]
@@ -137,18 +189,9 @@ fn an_unlimited_process_limit_keeps_the_spawn_budget_unlimited() {
 
 #[test]
 fn a_timeout_still_exits_124() {
-    let fixture = Fixture::new();
-    let output = fixture.run(&["--timeout", "1"], &["sleep", "30"]);
-    assert_ne!(
-        output.status.code(),
-        Some(SETUP_ERROR),
-        "{}",
-        stderr(&output)
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(TIMEOUT_EXIT),
-        "a wall timeout must exit 124: {}",
-        stderr(&output)
-    );
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        let output = fixture.run_backend(backend, &["--timeout", "1"], &["sleep", "30"]);
+        assert_timeout(&output, backend);
+    }
 }

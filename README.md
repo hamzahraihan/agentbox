@@ -4,7 +4,10 @@ Runs a command in a restricted environment so it can only change the project
 folder it was started in. This release implements the headless Run with layered
 [bubblewrap][bwrap] and Landlock isolation, a Policy file, protected paths, the
 WSL `/mnt` guard, snapshots and undo (issues #2 to #4 and #6), the credential
-proxy (issue #10), and built-in agent presets and stack templates (issue #8).
+proxy (issue #10), built-in agent presets and stack templates (issue #8),
+daemon Runs with `attach` and `stop` (issue #13), read-only Learning mode
+(issue #14), and a release-hardened hostile suite with measured benchmarks
+(issue #15).
 
 **This is process-level isolation, not a microVM.** Read the
 [threat model](AGENTS.md#3-threat-model) before relying on it. The guarantees
@@ -34,6 +37,7 @@ agentbox daemon --project <dir> [flags] -- <command...>
 agentbox attach --project <dir> [--run <run-id>|latest]
 agentbox stop --project <dir> [--run <run-id>|latest]
 agentbox learn --project <dir>
+agentbox tui --project <dir> [flags] -- <command...>
 ```
 
 `run` flags:
@@ -153,8 +157,9 @@ the sandboxed command cannot edit its own rules
 - A strict Run also applies Landlock inside the bubblewrap namespace: the
   `agentbox-landlock` helper restricts filesystem rights to read-only system
   paths plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`,
-  then `exec`s the command. Landlock alone cannot isolate the network or kill
-   a process tree.
+  then `exec`s the command. Landlock alone cannot isolate the network; a
+  detached watchdog with a parent-death signal kills the whole process tree if
+  agentbox is killed (`crates/agentbox-cli/tests/cleanup.rs`).
 - `.git/hooks`, `.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` are
   read-only even though the rest of the project is writable. `.env*` entries are
   hidden by a FUSE passthrough view of the project: open, stat and directory
@@ -169,8 +174,9 @@ the sandboxed command cannot edit its own rules
   exceeded. Each hit emits a `limit_hit` event and exits 123.
 
 A Landlock-only Run applies the same mount protections through the helper's
-private user/mount namespace, then drops all capabilities so the command cannot
-unmount them. It does not get a writable `/tmp`, or network/PID namespaces;
+private user/mount and PID namespaces, then drops all capabilities so the
+command cannot unmount them. It does not get a writable `/tmp` or a network
+namespace, and the helper dies with its parent;
 `doctor` and the run notices report what is missing. The filtered view needs
 `/dev/fuse` and `fusermount3`; it uses `fuser`'s pure-Rust ABI, not libfuse.
 agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
@@ -327,8 +333,8 @@ The supervisor acknowledges it, kills the child's process tree and publishes a
 terminal status. If the supervisor fails to acknowledge within five seconds,
 `stop` verifies the recorded PID's start time, kills the tree and writes a
 `forced-stop` status. It exits 0 only after no descendant survives; Landlock-only
-Runs are covered by walking `/proc`, because they have no PID namespace
-(`tests/stop.rs`). `daemon` exits 0 once launched; `attach` and `stop` use 0 for
+Runs use a parent-death watchdog to kill the tree when agentbox dies, and `stop`
+also verifies descendants through `/proc` (`tests/cleanup.rs`, `tests/stop.rs`). `daemon` exits 0 once launched; `attach` and `stop` use 0 for
 success, 2 when no Run matches, 125 for a refused project or invalid metadata,
 and 1 for I/O failure.
 
@@ -421,9 +427,9 @@ claim to infer silent denials
 ## Verification
 
 ```sh
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./scripts/check-fast.sh   # fmt, signal guard, clippy, unit tests
+./scripts/check.sh        # full suite including hostile and PTY tests
+cargo bench -p agentbox-cli
 ```
 
 The tests drive the built binary against throwaway directories with a fake
@@ -432,11 +438,14 @@ The tests drive the built binary against throwaway directories with a fake
 - Denial guarantees: `tests/escape_write.rs`, `tests/escape_env.rs`,
   `tests/escape_net.rs`, `tests/escape_protected.rs`, `tests/escape_dotenv.rs`,
   `tests/escape_mnt.rs`, `tests/escape_landlock.rs`, `tests/escape_fs.rs`,
-  `tests/project_root.rs`, `tests/config.rs`, `tests/cleanup.rs`,
-  `tests/fail_closed.rs`, `tests/install_net.rs` and
-  `tests/credential_proxy.rs`. The Install-mode test serves its fake registry
-  from a loopback listener; the credential-proxy test covers hostname filtering
-  and injection through the same loopback route.
+  `tests/escape_secret.rs`, `tests/project_root.rs`, `tests/config.rs`,
+  `tests/cleanup.rs`, `tests/fail_closed.rs`, `tests/install_net.rs` and
+  `tests/credential_proxy.rs`. Write, symlink, hard-link, protected-path,
+  `/proc`, secret-read and orphan-process tests run on strict, bubblewrap-only
+  and Landlock-only backends where the backend supports the feature. The
+  Install-mode test serves its fake registry from a loopback listener; the
+  credential-proxy test covers hostname filtering and injection through the
+  same loopback route.
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
 - Limits and budgets: `tests/limits.rs`.
@@ -452,7 +461,11 @@ The tests drive the built binary against throwaway directories with a fake
   negative tests that silent denials are not inferred and that nothing is
   applied automatically.
 - Normal work still functions: `tests/positive.rs` proves `git`, `python` and
-  `cargo` work inside the project.
+  `cargo` work inside the project on strict, bubblewrap-only and Landlock-only
+  backends.
+- Policy layers: `tests/presets.rs`, `tests/overlay.rs`, `tests/apply.rs`,
+  `tests/diff.rs` and `tests/backend_metadata.rs` cover preset/stack hosts and
+  paths, reviewed overlay changes and the recorded backend.
 - Snapshots and undo: `tests/undo_happy.rs`, `tests/snapshot_contents.rs`,
   `tests/snapshot_retention.rs`, `tests/undo_git.rs`, `tests/snapshot_hostile.rs`
   and `tests/snapshot_fail_closed.rs` cover capture, retention, restore, the
@@ -494,7 +507,23 @@ The cases and what dominates each:
   serializing each event and the pipe back to the harness. Every emitted line is
   parsed and checked for `version: 1`, so the count reflects real events.
 
-Numbers are wall-clock and machine-dependent; treat them as a repeatable
-baseline for spotting regressions, not as pass/fail thresholds.
+Measured on 2026-11-30 with WSL2 Ubuntu 24.04, Linux 6.18.58.1, cargo 1.100.0,
+rustc 1.100.0 and bubblewrap 0.9.0. Each case ran one discarded warm-up and
+seven measured runs; the harness exited 0.
+
+| Case | Min | Median | Max | Aggregate |
+|---|---|---|---|---|
+| strict run, empty project | 80.5 ms | 116.4 ms | 589.2 ms | 5 runs/s |
+| landlock run, empty project | 45.9 ms | 64.9 ms | 92.2 ms | 15 runs/s |
+| strict run, 64-file tree | 84.7 ms | 114.8 ms | 141.0 ms | 9 runs/s |
+| json events, 20000 lines | 281.5 ms | 331.1 ms | 375.3 ms | 60,670 events/s |
+
+The medians show a full strict run starting in roughly one tenth of a second on
+this host and about 52 ms less than the Landlock-only path, which is the
+observable cost of the bubblewrap layer. The strict empty-project max is an
+outlier; use the median. These numbers are wall-clock and machine-dependent;
+treat them as a repeatable baseline for spotting regressions, not as pass/fail
+thresholds. The raw measurement record is kept outside the repository at
+`/var/tmp/agentbox-issue15-bench.txt` for this release run.
 
 [bwrap]: https://github.com/containers/bubblewrap

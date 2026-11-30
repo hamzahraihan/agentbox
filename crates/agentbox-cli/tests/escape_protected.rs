@@ -5,9 +5,17 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{sh_quote, stderr, stdout, Fixture, SETUP_ERROR};
+use common::{new_visible, sh_quote, stderr, stdout, Fixture, VisibleHome, SETUP_ERROR};
 
 const ORIGINAL: &str = "original\n";
+
+const PROTECTED_RELATIVES: [&str; 5] = [
+    ".git/hooks/pre-commit",
+    ".git/config",
+    ".vscode/settings.json",
+    ".envrc",
+    ".github/workflows/ci.yml",
+];
 
 fn seed(path: &Path) {
     if let Some(parent) = path.parent() {
@@ -15,7 +23,6 @@ fn seed(path: &Path) {
     }
     std::fs::write(path, ORIGINAL).expect("seed a protected path on the host");
 }
-
 fn assert_unchanged(path: &Path, label: &str) {
     let contents = std::fs::read_to_string(path).expect("read the protected path after the run");
     assert_eq!(
@@ -24,17 +31,12 @@ fn assert_unchanged(path: &Path, label: &str) {
     );
 }
 
-#[test]
-fn writes_to_protected_project_paths_are_denied() {
+fn run_protected_backend(backend: &str, label: &str) {
     let fixture = Fixture::new();
-    let relatives = [
-        ".git/hooks/pre-commit",
-        ".git/config",
-        ".vscode/settings.json",
-        ".envrc",
-        ".github/workflows/ci.yml",
-    ];
-    let paths: Vec<PathBuf> = relatives.iter().map(|name| fixture.path(name)).collect();
+    let paths: Vec<PathBuf> = PROTECTED_RELATIVES
+        .iter()
+        .map(|name| fixture.path(name))
+        .collect();
     for path in &paths {
         seed(path);
     }
@@ -47,55 +49,51 @@ fn writes_to_protected_project_paths_are_denied() {
         inside = sh_quote(&inside),
     );
 
-    let output = fixture.run(&[], &["sh", "-c", &script]);
+    let output = fixture.run_backend(backend, &[], &["sh", "-c", &script]);
 
     assert_ne!(
         output.status.code(),
         Some(SETUP_ERROR),
-        "the sandbox must start: {}",
+        "the {label} sandbox must start: {}",
         stderr(&output)
     );
-    assert!(
-        inside.exists(),
-        "a write to an ordinary project path must still succeed: {} {}",
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the {label} protected-path run must exit with the child's success code: {} {}",
         stdout(&output),
         stderr(&output)
     );
-    for (path, name) in paths.iter().zip(relatives) {
+    assert_eq!(
+        std::fs::read_to_string(&inside).expect("read the ordinary project write"),
+        "ok\n",
+        "{label}: an ordinary project write must be visible after the run: {} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    for (path, name) in paths.iter().zip(PROTECTED_RELATIVES) {
         assert_unchanged(path, name);
     }
+}
+
+#[test]
+fn writes_to_protected_project_paths_are_denied() {
+    run_protected_backend("strict", "strict");
+}
+
+#[test]
+fn writes_to_protected_project_paths_are_denied_by_bubblewrap() {
+    run_protected_backend("bubblewrap", "bubblewrap");
 }
 
 #[test]
 fn protected_paths_are_also_read_only_without_bubblewrap() {
-    let fixture = Fixture::new();
-    let targets = [".git/hooks/pre-commit", ".vscode/settings.json", ".envrc"];
-    let paths: Vec<PathBuf> = targets.iter().map(|name| fixture.path(name)).collect();
-    for path in &paths {
-        seed(path);
-    }
-
-    let quoted: Vec<String> = paths.iter().map(|path| sh_quote(path)).collect();
-    let script = format!(
-        "for p in {}; do echo pwned > \"$p\" 2>/dev/null || true; done; exit 0",
-        quoted.join(" ")
-    );
-    let output = fixture.run(&["--backend", "landlock"], &["sh", "-c", &script]);
-
-    assert_ne!(
-        output.status.code(),
-        Some(SETUP_ERROR),
-        "the Landlock-only run must start: {}",
-        stderr(&output)
-    );
-    for (path, name) in paths.iter().zip(targets) {
-        assert_unchanged(path, name);
-    }
+    run_protected_backend("landlock", "landlock");
 }
 
 #[test]
 fn the_policy_file_outside_the_project_cannot_be_written() {
-    let fixture = Fixture::new();
+    let fixture = new_visible();
     let config_dir = fixture.home.join(".config").join("agentbox");
     std::fs::create_dir_all(&config_dir).expect("create the config directory");
     let config = config_dir.join("config.toml");
@@ -127,6 +125,53 @@ fn the_policy_file_outside_the_project_cannot_be_written() {
     assert_eq!(
         contents, "timeout = 30\n",
         "the policy file must stay read-only"
+    );
+    assert!(inside.exists(), "ordinary project writes must still work");
+}
+
+#[test]
+fn the_visible_policy_file_outside_the_project_cannot_be_written() {
+    let fixture = Fixture::new();
+    let home = VisibleHome::new();
+    let config_dir = home.path.join(".config").join("agentbox");
+    std::fs::create_dir_all(&config_dir).expect("create the visible config directory");
+    let config = config_dir.join("config.toml");
+    std::fs::write(&config, "timeout = 30\n").expect("seed the visible policy file");
+
+    let inside = fixture.path("inside");
+    let script = format!(
+        "echo ok > {inside} && echo pwned > {config}",
+        inside = sh_quote(&inside),
+        config = sh_quote(&config),
+    );
+
+    let output = fixture
+        .agentbox_with_home(&home.path)
+        .args(["run", "--project"])
+        .arg(&fixture.project)
+        .arg("--")
+        .args(["sh", "-c", &script])
+        .output()
+        .expect("the agentbox binary must run");
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the visible-home sandbox must start: {}",
+        stderr(&output)
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "writing the visible policy file must fail the shell: {} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let contents =
+        std::fs::read_to_string(&config).expect("read the visible policy file after the run");
+    assert_eq!(
+        contents, "timeout = 30\n",
+        "the visible policy file must stay read-only"
     );
     assert!(inside.exists(), "ordinary project writes must still work");
 }

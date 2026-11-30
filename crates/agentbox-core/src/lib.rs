@@ -32,7 +32,7 @@ pub use events::{Event, EventEnvelope};
 pub use overlay::{OverlayChange, OverlayChangeKind, OverlayMeta, OverlayOutcome};
 pub use policy::{
     canonicalize_project, is_hostname, is_protected_relative, is_suspicious_relative,
-    validate_project_root, NetworkMode, Policy,
+    validate_project_root, wsl_detected_from, NetworkMode, Policy,
 };
 pub use presets::{preset, stack, Profile, PRESET_NAMES, STACK_NAMES};
 pub use runner::{run, RunOutcome};

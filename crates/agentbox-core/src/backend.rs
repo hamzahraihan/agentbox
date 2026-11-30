@@ -417,6 +417,13 @@ pub fn bubblewrap_argv(
         args.push(path.as_os_str().to_owned());
         args.push(path.as_os_str().to_owned());
     }
+    // Host credential directories stay outside the project and sandbox home;
+    // cover them with empty tmpfs so the read-only root mount cannot expose
+    // them to the child (issue #15, scenario S3).
+    for path in hidden_home_dirs() {
+        args.push("--tmpfs".into());
+        args.push(path.as_os_str().to_owned());
+    }
     if policy.hide_mnt {
         args.push("--tmpfs".into());
         args.push("/mnt".into());
@@ -529,6 +536,12 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
     for path in &policy.read_paths {
         push("ro-bind", path, path);
     }
+    // Host credential directories are covered by an empty tmpfs before the
+    // Landlock rules are applied, because Landlock cannot deny a path that a
+    // `--ro /` rule already allows (issue #15, scenario S3).
+    for path in hidden_home_dirs() {
+        push("tmpfs", Path::new(""), &path);
+    }
     if policy.hide_mnt {
         push("tmpfs", Path::new(""), Path::new("/mnt"));
     }
@@ -580,6 +593,44 @@ fn push_setenv(args: &mut Vec<OsString>, key: &str, value: &OsStr) {
     args.push("--setenv".into());
     args.push(key.into());
     args.push(value.to_owned());
+}
+
+/// Home-relative directories that must not be readable inside the sandbox,
+/// because they commonly hold host credentials (issue #15, scenario S3).
+///
+/// Necessary: names the security boundary this constant encodes. The host
+/// `HOME` is otherwise visible through a bubblewrap read-only root mount or
+/// a Landlock `--ro /` rule; without this list those credential directories
+/// remain reachable. The fix covers each existing directory with an empty
+/// tmpfs inside the sandbox namespace, because the mount layer is the only
+/// boundary that can deny a path Landlock has already allowed.
+const HOST_SECRET_HOME_SUBPATHS: &[&str] = &[".ssh", ".aws", ".gnupg", ".config/gh"];
+
+/// The existing host `HOME` secret directories to hide from a child.
+fn hidden_home_dirs() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    if home.is_empty() {
+        return Vec::new();
+    }
+    let home = PathBuf::from(home);
+    let canonical_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let mut paths = Vec::new();
+    for subpath in HOST_SECRET_HOME_SUBPATHS {
+        for candidate in [home.join(subpath), canonical_home.join(subpath)] {
+            if !candidate.exists() || paths.contains(&candidate) {
+                continue;
+            }
+            paths.push(candidate.clone());
+            if let Ok(target) = std::fs::canonicalize(&candidate) {
+                if target != candidate && !paths.contains(&target) {
+                    paths.push(target);
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// Read an environment variable, falling back when it is unset or empty.

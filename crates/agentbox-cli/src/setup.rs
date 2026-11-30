@@ -187,7 +187,7 @@ pub fn prepare(
         eprintln!("agentbox: not enforced: {reason}");
     }
     if !plan.layers.contains(&BackendKind::Bubblewrap) {
-        eprintln!("agentbox: not enforced: private /tmp, PID and network namespaces");
+        eprintln!("agentbox: not enforced: private /tmp and network namespaces");
     }
     let _ = std::io::stderr().flush();
 

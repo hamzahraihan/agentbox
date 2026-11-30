@@ -336,8 +336,16 @@ fn refuse_hard_links(project: &Path) -> Result<(), CoreError> {
 
 fn wsl_detected() -> bool {
     std::fs::read_to_string("/proc/version")
-        .map(|contents| contents.to_lowercase().contains("microsoft"))
+        .map(|contents| wsl_detected_from(&contents))
         .unwrap_or(false)
+}
+
+/// True when a `/proc/version` body names Microsoft, i.e. the host is WSL.
+///
+/// The testable half of WSL detection: callers read `/proc/version` and feed
+/// the text in, so the decision itself has no I/O and no `#[ignore]`d test.
+pub fn wsl_detected_from(version_text: &str) -> bool {
+    version_text.to_lowercase().contains("microsoft")
 }
 
 /// Nanoseconds since the Unix epoch, or `0` if the clock precedes it.
@@ -346,4 +354,31 @@ fn nanos_since_epoch() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wsl_detected_from;
+
+    #[test]
+    fn wsl_detected_from_matches_microsoft_strings() {
+        assert!(wsl_detected_from(
+            "Linux version 5.15.153.1-microsoft-standard-WSL2 (root@build)"
+        ));
+        assert!(wsl_detected_from(
+            "LINUX version 6.1-MICROSOFT-Win32-OpenMP"
+        ));
+        assert!(wsl_detected_from(
+            "linux version 5.15.80.1-Microsoft-Standard-WSL2"
+        ));
+    }
+
+    #[test]
+    fn wsl_detected_from_rejects_non_microsoft_strings() {
+        assert!(!wsl_detected_from(
+            "Linux version 6.8.0-1-amd64 (debian-kernel@debian.org)"
+        ));
+        assert!(!wsl_detected_from(""));
+        assert!(!wsl_detected_from("unknown"));
+    }
 }

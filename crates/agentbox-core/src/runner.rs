@@ -6,7 +6,9 @@
 //! Every observation reaches the caller through the event channel; nothing is
 //! printed here.
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -249,6 +251,32 @@ fn spawn_budget(
     }))
 }
 
+/// Resolve *program* to an absolute path by searching the parent's `PATH`.
+///
+/// bwrap is PID 1 in the sandbox's PID namespace and its own `/proc/<pid>/environ`
+/// stays readable by the child, so it must start with a cleared environment.
+/// Resolving the binary first keeps the lookup working without passing `PATH` through.
+fn resolve_in_parent_path(program: &str) -> Result<PathBuf, CoreError> {
+    let direct = PathBuf::from(program);
+    if direct.components().count() > 1 {
+        return Ok(direct);
+    }
+    let paths = std::env::var_os("PATH").ok_or_else(|| {
+        CoreError::BackendUnavailable("PATH is unset; cannot locate bwrap".to_string())
+    })?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(program);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+    Err(CoreError::BackendUnavailable(format!(
+        "{program} not found in PATH"
+    )))
+}
+
 /// Spawn the outermost layer of *plan* and wire its stdout/stderr to pipes.
 fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<Child, CoreError> {
     if plan.layers.is_empty() {
@@ -301,8 +329,14 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
             None
         };
         let args = bubblewrap_argv(policy, &command, helper.as_deref())?;
-        cmd = Command::new("bwrap");
+        let bwrap = resolve_in_parent_path("bwrap")?;
+        cmd = Command::new(bwrap);
         cmd.args(args);
+        // bwrap is PID 1 in the sandbox's PID namespace; its own environ is
+        // readable by the child, so it must not inherit the parent's secrets.
+        // --clearenv only scrubs the exec'd command, not bwrap itself.
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin");
     } else {
         let helper = landlock::helper_path()?;
         let args = landlock_argv(policy, &command, !has_bwrap)?;
@@ -324,7 +358,29 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
         cmd.pre_exec(move || limits::apply(rlimits));
     }
 
-    cmd.spawn().map_err(CoreError::SpawnFailed)
+    let child = cmd.spawn().map_err(CoreError::SpawnFailed)?;
+
+    if !has_bwrap {
+        if let Some(root) = child.id() {
+            if let Some(starttime) = limits::start_time(root) {
+                let mut watcher = std::process::Command::new(landlock::helper_path()?);
+                watcher.args([
+                    "--kill-tree",
+                    &root.to_string(),
+                    "--kill-starttime",
+                    &starttime.to_string(),
+                ]);
+                watcher.stdin(std::process::Stdio::null());
+                watcher.stdout(std::process::Stdio::null());
+                watcher.stderr(std::process::Stdio::null());
+                if let Err(err) = watcher.spawn() {
+                    tracing::warn!(error = %err, "cannot start landlock parent-death watchdog");
+                }
+            }
+        }
+    }
+
+    Ok(child)
 }
 
 /// Report a normal exit, detecting rlimit signals raised by the kernel.

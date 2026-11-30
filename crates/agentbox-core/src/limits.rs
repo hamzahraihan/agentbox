@@ -73,6 +73,17 @@ fn set(
     Ok(())
 }
 
+/// Field 22 of `/proc/<pid>/stat`, used to detect PID reuse.
+pub fn start_time(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = text.rfind(')')? + 2;
+    text[after_comm..]
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+}
+
 /// Collect the live descendants of *root_pid* by walking `/proc` children
 /// links. The host sees every namespace member as a descendant of the outer
 /// helper, so this observes the sandbox regardless of PID namespaces.

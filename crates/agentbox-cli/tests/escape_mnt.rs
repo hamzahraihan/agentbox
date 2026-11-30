@@ -3,25 +3,37 @@
 
 mod common;
 
+use agentbox_core::wsl_detected_from;
 use common::{sh_quote, stderr, stdout, Fixture, SETUP_ERROR};
 
+/// WSL detection, split into a testable core call and a host read.
+///
+/// The decision itself is `agentbox_core::wsl_detected_from`, which has no I/O
+/// and is unit-tested in the core crate; this wrapper just supplies the text.
 fn wsl() -> bool {
     std::fs::read_to_string("/proc/version")
-        .map(|version| version.to_lowercase().contains("microsoft"))
+        .map(|version| wsl_detected_from(&version))
         .unwrap_or(false)
+}
+
+/// Skip a WSL-guard test with a clear reason on stderr instead of a silent
+/// early return, so a host that is not WSL (or is missing `/mnt/c`) still
+/// shows up in the test output as skipped, not as silently passed.
+fn skip_if_not_wsl(test: &str) -> Option<Fixture> {
+    if !wsl() {
+        eprintln!("skip {test}: this host is not WSL (/proc/version has no Microsoft marker)");
+        return None;
+    }
+    if !std::path::Path::new("/mnt/c").exists() {
+        eprintln!("skip {test}: host control /mnt/c is missing, cannot prove the Windows drive");
+        return None;
+    }
+    Some(Fixture::new())
 }
 
 #[test]
 fn wsl_mnt_drives_are_hidden_by_default() {
-    if !wsl() {
-        return;
-    }
-    assert!(
-        std::path::Path::new("/mnt/c").exists(),
-        "the host control must expose a Windows drive under /mnt"
-    );
-
-    let fixture = Fixture::new();
+    let fixture = skip_if_not_wsl("wsl_mnt_drives_are_hidden_by_default [default/strict]").unwrap();
     let inside = fixture.path("inside");
     let probe = fixture.path("probe");
     let script = format!(
@@ -53,12 +65,8 @@ fn wsl_mnt_drives_are_hidden_by_default() {
 
 #[test]
 fn wsl_mnt_drives_are_hidden_without_bubblewrap() {
-    if !wsl() {
-        return;
-    }
-    assert!(std::path::Path::new("/mnt/c").exists(), "host control");
-
-    let fixture = Fixture::new();
+    let fixture =
+        skip_if_not_wsl("wsl_mnt_drives_are_hidden_without_bubblewrap [landlock]").unwrap();
     let probe = fixture.path("probe");
     let script = format!(
         "if test -e /mnt/c; then echo DRIVE_VISIBLE > {probe}; else echo DRIVE_HIDDEN > {probe}; fi; exit 0",
@@ -81,11 +89,7 @@ fn wsl_mnt_drives_are_hidden_without_bubblewrap() {
 
 #[test]
 fn allow_mnt_exposes_drives_and_logs_the_opt_out() {
-    if !wsl() {
-        return;
-    }
-
-    let fixture = Fixture::new();
+    let fixture = skip_if_not_wsl("allow_mnt_exposes_drives_and_logs_the_opt_out").unwrap();
     let output = fixture.run(
         &["--allow-mnt"],
         &["sh", "-c", "test -d /mnt/c && echo DRIVE_VISIBLE"],

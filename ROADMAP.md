@@ -9,7 +9,8 @@ Effort: **S** (a day or two), **M** (about a week), **L** (more than a week).
 ## Positioning
 
 agentbox gives lightweight users straight-up isolation for AI coding agents,
-with near-zero startup cost and direct access to the project folder. It
+with measured startup cost (see the [README benchmark table](README.md#benchmarks))
+and direct access to the project folder. It
 targets the realistic risks of using free or lower-trust models: accidental
 damage, prompt injection, leaked secrets, and runaway processes.
 
@@ -29,7 +30,7 @@ It is deliberately **not** a microVM. See "Non-goals" at the bottom.
 | Protected paths inside the project (`.git/hooks`, `.vscode/`, `.envrc`, `.github/workflows/`; hide `.env*`) | Blocks persistence through files that run later, outside the sandbox | S |
 | WSL guard: hide `/mnt/*` by default | Windows drives are otherwise reachable from WSL | S |
 | `agentbox doctor` | Reports kernel, Landlock ABI, bwrap, and WSL exposure | S |
-| Hostile test suite + positive tests | Makes the project credible | M |
+| Hostile test suite + positive tests (done in #15) | Escape tests and `git`/`python`/`cargo` positives on every supporting backend | M |
 | Headless `--json` event output | Usable from scripts and agents | S |
 
 Done from P0: the first headless Run (issue #2) works with the bubblewrap
@@ -108,7 +109,7 @@ These are the parts that translate to a lightweight design.
 | Feature | What it does | Effort |
 |---|---|---|
 | Diff review (`agentbox diff`) (done) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
-| Budget guards | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
+| Budget guards (done in #5) | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
 | Install mode (done in #9) | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, enforced by a minimal registry proxy | M |
 | Learning mode (done in #14) | Read-only suggestions from observable events and bundled Preset/Stack data; no silent-denial inference | M |
 | Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
@@ -141,7 +142,7 @@ These are the parts that translate to a lightweight design.
 |---|---|
 | M1 | P0 core, bwrap backend, headless run |
 | M2 | Landlock backend, limits, protected paths, WSL guard, `doctor` |
-| M3 | Hostile test suite, benchmarks, first release |
+| M3 | Hostile test suite, benchmarks, first release (done in #15) |
 | M4 | Network modes done; credential proxy (#10) done |
 | M5 | Apply (done), presets and templates (done in #8) |
 | M6 | Diff review, budget guards, TUI, daemon/attach/stop (#13), learning mode (#14) |

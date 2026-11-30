@@ -96,6 +96,17 @@ impl Fixture {
         command.output().expect("the agentbox binary must run")
     }
 
+    /// Run `agentbox run --project <project> --backend <backend> [args...] -- <child...>`.
+    pub fn run_backend(&self, backend: &str, args: &[&str], child: &[&str]) -> Output {
+        let mut command = self.agentbox();
+        command.arg("run").arg("--project").arg(&self.project);
+        command.arg("--backend").arg(backend);
+        command.args(args);
+        command.arg("--");
+        command.args(child);
+        command.output().expect("the agentbox binary must run")
+    }
+
     /// A path inside the project folder.
     pub fn path(&self, name: &str) -> PathBuf {
         self.project.join(name)
@@ -107,6 +118,25 @@ impl Fixture {
         let outside = self.temp.path().join("outside");
         std::fs::create_dir_all(&outside).expect("create the outside directory");
         outside
+    }
+}
+
+/// A fixture whose temp root lives under `/var/tmp`, which bubblewrap keeps
+/// visible. `Fixture::new` uses the system temp dir, which bubblewrap hides
+/// behind a private `/tmp`, so a denial test using it would pass because the
+/// path is missing rather than because the child was denied.
+pub fn new_visible() -> Fixture {
+    let temp = tempfile::Builder::new()
+        .tempdir_in("/var/tmp")
+        .expect("create a temporary directory under /var/tmp");
+    let project = temp.path().join("project");
+    let home = temp.path().join("fake-home");
+    std::fs::create_dir_all(&project).expect("create the project directory");
+    std::fs::create_dir_all(&home).expect("create the fake HOME directory");
+    Fixture {
+        temp,
+        project,
+        home,
     }
 }
 

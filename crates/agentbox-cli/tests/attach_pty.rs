@@ -218,7 +218,7 @@ fn attach_on_finished_run_replays_and_returns_zero() {
     let token = unique_token("FINISHED");
     let (id, dir, _guard) = start_daemon(&fixture, &token, &["sh", "-c", "echo FINISHED-LINE"]);
     assert!(
-        poll_until(|| status(&dir).and_then(|value| value
+        poll_until_with(PTY_DEADLINE, || status(&dir).and_then(|value| value
             .get("state")
             .and_then(|v| v.as_str())
             .map(str::to_owned))

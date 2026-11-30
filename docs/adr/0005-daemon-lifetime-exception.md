@@ -38,9 +38,11 @@ cannot make it signal an unrelated tree.
   `cleanup.rs` hostile tests.
 - A daemon run's child output lives in the journal, not on the launching CLI's
   stdout. Only the run id is printed there.
-- Landlock-only runs have no PID namespace and no `--die-with-parent`, so stop
-  kills descendants by walking `/proc`; the guarantee is weaker than the
-  bubblewrap path and is documented as such.
+- Landlock-only runs use a detached watchdog with a parent-death signal so a
+  SIGKILLed agentbox kills the process tree; `stop` also verifies that no
+  descendant survives by walking `/proc`
+  (`crates/agentbox-cli/tests/cleanup.rs`,
+  `crates/agentbox-cli/tests/stop.rs`).
 - A SIGKILLed supervisor can leave a stale `running` status. Consumers validate
   the PID's start time, and v1 does not reap old run directories.
 - The journal is append-only and unbounded in v1; rotation is a later ticket.

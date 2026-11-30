@@ -6,4 +6,4 @@ The proxy is the Run's sole route out. `bwrap --unshare-net` isolates the Run to
 
 ADR 0013 remains correct for `--net on` and for general allow/denylists. This decision supersedes it only for Install-mode registry filtering. General hostname filtering and credential injection remain with the Credential proxy in issue #10.
 
-See the [threat model](../../AGENTS.md#3-threat-model) for what is and is not defended.
+`crates/agentbox-cli/tests/install_net.rs` exercises the allowlist and the loopback-only route. See the [threat model](../../AGENTS.md#3-threat-model) for what is and is not defended.

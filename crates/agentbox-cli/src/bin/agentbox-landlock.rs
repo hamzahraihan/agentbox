@@ -8,6 +8,9 @@
 //! not exist, so the helper exits 125 instead of running the command
 //! unprotected.
 
+#[path = "../process_tree.rs"]
+mod process_tree;
+
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::OpenOptions;
@@ -41,7 +44,13 @@ struct Cli {
     /// Path the sandboxed command may read and write.
     #[arg(long, value_name = "PATH")]
     rw: Vec<PathBuf>,
-    #[arg(last = true, required = true)]
+    /// Internal mode: kill a process tree when this process's parent dies.
+    #[arg(long, hide = true)]
+    kill_tree: Option<u32>,
+    /// Start time of the tree root, used to avoid signalling a reused PID.
+    #[arg(long, hide = true)]
+    kill_starttime: Option<u64>,
+    #[arg(last = true)]
     command: Vec<String>,
 }
 
@@ -70,6 +79,9 @@ fn main() {
 /// The returned value only happens on a failure path; a successful `exec`
 /// never returns.
 fn run(cli: &Cli) -> i32 {
+    if let (Some(root), Some(starttime)) = (cli.kill_tree, cli.kill_starttime) {
+        return watchdog(root, starttime);
+    }
     if cli.mount_ns {
         let ops = match parse_mount_ops(cli) {
             Ok(ops) => ops,
@@ -78,13 +90,13 @@ fn run(cli: &Cli) -> i32 {
         if let Err(err) = setup_mount_namespace(&ops) {
             return fail(&format!("mount namespace setup failed: {err}"));
         }
-        if let Err(err) = drop_capabilities() {
-            return fail(&format!("cannot drop capabilities: {err}"));
-        }
     } else if !cli.mount_op.is_empty() {
         return fail("--mount-op given without --mount-ns; refusing to ignore mount operations");
     }
 
+    if let Err(err) = drop_capabilities() {
+        return fail(&format!("cannot drop capabilities: {err}"));
+    }
     let status = match restrict(cli) {
         Ok(status) => status,
         Err(err) => return fail(&format!("landlock setup failed: {err}")),
@@ -98,6 +110,39 @@ fn run(cli: &Cli) -> i32 {
     }
 
     exec(cli)
+}
+
+fn watchdog(root: u32, starttime: u64) -> i32 {
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        // SAFETY: the set is initialised before use; sigemptyset and sigaddset
+        // only prepare it, and pthread_sigmask only changes this thread's mask.
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        // SAFETY: prctl only sets this process's parent-death signal with a
+        // valid signal number and no pointers.
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        // SAFETY: getppid has no side effects. Reparenting means the parent
+        // died before prctl took effect.
+        if libc::getppid() == 1 {
+            // SAFETY: raise targets this thread where SIGTERM is blocked, so
+            // the signal stays pending until sigwait dequeues it.
+            libc::raise(libc::SIGTERM);
+        }
+    }
+
+    let mut signal = 0;
+    unsafe {
+        // SAFETY: sigwait blocks until one of the prepared signals is pending
+        // and writes only the signal number through the valid pointer.
+        libc::sigwait(&set, &mut signal);
+    }
+
+    if process_tree::process_alive(root, starttime) {
+        process_tree::signal_tree(root, libc::SIGKILL);
+    }
+    0
 }
 
 /// Validate, deduplicate and sort the raw `--mount-op` values.

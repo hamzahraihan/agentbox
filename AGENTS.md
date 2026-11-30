@@ -34,8 +34,14 @@ Two frontends share one core:
 - Accidental writes or deletes outside the project folder.
 - Prompt injection: hostile text telling the agent to read secrets or send
   them out.
-- Secret leakage through environment variables.
-- Runaway processes: fork bombs, infinite loops, memory or disk exhaustion.
+- Secret leakage through environment variables, including `/proc/*/environ`
+  reads of the host process that starts a bubblewrap-only Run
+  (`crates/agentbox-cli/tests/escape_fs.rs`).
+- Reading host credential directories (`.ssh`, `.aws`, `.gnupg` and
+  `.config/gh`) through the read-only root mount
+  (`crates/agentbox-cli/tests/escape_secret.rs`).
+- Runaway processes: fork bombs, infinite loops, memory or disk exhaustion
+  (`crates/agentbox-cli/tests/limits.rs`).
 - Persistence through files that execute later, outside the sandbox
   (git hooks, editor task files, CI workflows, shell rc files).
 
@@ -43,7 +49,11 @@ Two frontends share one core:
 
 - Kernel or hypervisor vulnerabilities.
 - Side channels.
-- Anything an agent does legitimately inside the project folder.
+- Anything an agent does legitimately inside the project folder. Host paths
+  made readable by the read-only root can be copied into the project; an `mv`
+  trick therefore cannot be required to leave the project's copy absent. The
+  hostile test asserts the outside source is not deleted or modified
+  (`crates/agentbox-cli/tests/escape_fs.rs`).
 - Reading snapshot contents by a sandboxed child in v1; snapshots are
   tamper-proof but readable, and `.env*` files are never captured.
 - Data exfiltration when the user explicitly enables network access.
@@ -70,10 +80,11 @@ A daemonized Run stores its status and event journal under
 child cannot rewrite its own history
 (`crates/agentbox-cli/tests/daemon.rs`). `attach` only replays that journal and
 is read-only: it cannot approve a one-Run policy opt-out for a Run it does not
-own (`crates/agentbox-cli/tests/attach_pty.rs`). The Landlock-only backend has
-no PID namespace, so `stop` kills descendants by walking `/proc` rather than
-relying on namespace teardown; `stop` verifies that no descendant survives
-before it exits 0 (`crates/agentbox-cli/tests/stop.rs`).
+own (`crates/agentbox-cli/tests/attach_pty.rs`). The Landlock-only backend uses
+a detached watchdog with a parent-death signal so a SIGKILLed agentbox still
+kills the whole process tree; `stop` also verifies that no descendant survives
+before it exits 0
+(`crates/agentbox-cli/tests/cleanup.rs`, `crates/agentbox-cli/tests/stop.rs`).
 
 Learning mode reads only observable limit hits, filtered-view denials and
 bundled Preset/Stack data; it never infers silent EACCES denials and never
@@ -236,7 +247,7 @@ agentbox learn --project <dir>
 ## 14. Related files
 
 - `ROADMAP.md`: planned features and priorities.
-- `README.md`: usage, results table, benchmarks, and the full threat model.
+- `README.md`: usage, measured benchmark table, verification coverage, and the link to this threat model.
 - `CODING_STANDARDS.md`: testing and style rules for reviewers.
 
 ## Agent skills
