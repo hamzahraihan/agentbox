@@ -1,17 +1,39 @@
 # agentbox
 
-Runs a command in a restricted environment so it can only change the project
-folder it was started in. This release implements the headless Run with layered
-[bubblewrap][bwrap] and Landlock isolation, a Policy file, protected paths, the
-WSL `/mnt` guard, snapshots and undo (issues #2 to #4 and #6), the credential
-proxy (issue #10), built-in agent presets and stack templates (issue #8),
-daemon Runs with `attach` and `stop` (issue #13), read-only Learning mode
-(issue #14), and a release-hardened hostile suite with measured benchmarks
-(issue #15).
+agentbox runs one command — usually an AI coding agent — inside a restricted
+environment where it can only change the project folder it was started in. There
+is no VM, no container and no private Docker daemon: the child is an ordinary
+Linux process with namespaces, [bubblewrap][bwrap] and Landlock applied to it.
+
+It is built for solo developers working with free or lower-trust models, where an
+agent may hallucinate a path, delete something it should not touch, loop forever,
+or follow instructions hidden in a file or a web page.
 
 **This is process-level isolation, not a microVM.** Read the
-[threat model](AGENTS.md#3-threat-model) before relying on it. The guarantees
-below are demonstrated by the hostile tests in `crates/agentbox-cli/tests/`.
+[threat model](AGENTS.md#3-threat-model) before relying on it. Every guarantee
+stated in this file is exercised by a hostile test in
+`crates/agentbox-cli/tests/`.
+
+## Table of contents
+
+- [Quick start](#quick-start)
+- [Installation](#installation)
+- [How it works](#how-it-works)
+- [Usage](#usage)
+- [Policy file and precedence](#policy-file-and-precedence)
+- [Isolation applied to a Run](#isolation-applied-to-a-run)
+- [Credential proxy](#credential-proxy)
+- [Snapshots and undo](#snapshots-and-undo)
+- [Overlay and apply](#overlay-and-apply)
+- [Daemon Runs, attach and stop](#daemon-runs-attach-and-stop)
+- [Presets and stack templates](#presets-and-stack-templates)
+- [JSON events](#json-events)
+- [Violation log](#violation-log)
+- [Learning mode](#learning-mode)
+- [Verification](#verification)
+- [Benchmarks](#benchmarks)
+- [For the internals](#for-the-internals)
+- [Release notes](#release-notes)
 
 ## Requirements
 
