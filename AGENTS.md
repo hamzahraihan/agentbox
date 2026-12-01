@@ -230,8 +230,8 @@ agentbox learn --project <dir>
   leaks. Fix the sandbox.
 - Do not claim something is secure or isolated in docs or commit messages
   without a test that demonstrates it.
-- Ask before adding dependencies, changing exit codes, or changing the policy
-  schema.
+- Reviewer rules for dependencies, exit codes and the policy schema: see
+  `CODING_STANDARDS.md#review`.
 - One concern per commit. Small, reviewable changes.
 
 ## 13. Definition of done
@@ -263,3 +263,7 @@ Five canonical triage roles map to same-named GitHub labels. See `docs/agents/tr
 ### Domain docs
 
 Single-context layout: one root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
+
+### Session state
+
+Durable build progress, handoffs and where session logs live. See `docs/agents/session-state.md`.

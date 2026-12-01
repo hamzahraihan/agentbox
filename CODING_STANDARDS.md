@@ -43,3 +43,5 @@ enforces.
 - Verify that tests observe behavior through public interfaces, not internals.
 - A reader of a versioned stream must reject unknown versions; a long-lived
   viewer must re-read mutable status instead of caching it at startup.
+- Ask before adding a dependency, changing an exit code, or changing the policy
+  schema.
