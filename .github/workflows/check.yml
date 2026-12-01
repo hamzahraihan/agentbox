@@ -7,7 +7,9 @@ on:
 
 jobs:
   full-check:
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to Ubuntu 26.04 (bubblewrap 0.11) on 2026-12-01 and
+    # broke the filtered-view bind; 24.04 is the documented target platform.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
