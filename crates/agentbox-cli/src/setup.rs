@@ -323,9 +323,13 @@ pub fn prepare(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let mountpoint =
-            std::env::temp_dir().join(format!("agentbox-view-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&mountpoint)
+        let mountpoint = crate::data_dir::canonical_views_root()?
+            .join(format!("agentbox-view-{}-{nanos}", std::process::id()));
+        if let Some(parent) = mountpoint.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create the filtered view root: {err}"))?;
+        }
+        std::fs::create_dir(&mountpoint)
             .map_err(|err| format!("cannot create filtered project view: {err}"))?;
         let mut watchdog = spawn_watchdog(&mountpoint).map_err(|err| {
             let _ = std::fs::remove_dir(&mountpoint);

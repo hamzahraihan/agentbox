@@ -123,14 +123,16 @@ fn wait_for_mount(pid: u32, timeout: Duration) -> bool {
 }
 
 /// The mountpoint name contains the agentbox PID, so a test can identify its
-/// own view without being confused by stale or concurrent views.
+/// own view without being confused by stale or concurrent views. The view lives
+/// under the Run's data directory, not `/tmp`, because bubblewrap replaces
+/// `/tmp` with a private tmpfs.
 fn view_mount_for(pid: u32) -> Option<String> {
-    let prefix = format!("{}/agentbox-view-{pid}-", std::env::temp_dir().display());
+    let needle = format!("/agentbox-view-{pid}-");
     let contents = std::fs::read_to_string("/proc/self/mountinfo")
         .expect("/proc/self/mountinfo must be readable");
     contents.lines().find_map(|line| {
         line.split_whitespace()
-            .find(|part| part.starts_with(&prefix))
+            .find(|part| part.contains(&needle))
             .map(str::to_string)
     })
 }

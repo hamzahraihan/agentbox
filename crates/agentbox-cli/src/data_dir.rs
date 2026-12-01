@@ -36,6 +36,20 @@ pub fn canonical_overlays_root() -> Result<PathBuf, String> {
     canonical_data_root("overlays", "overlay")
 }
 
+/// Resolve the canonical filtered-view root at `$HOME/.local/share/agentbox/views`.
+///
+/// A FUSE view must not live under `/tmp`. Bubblewrap mounts a private tmpfs
+/// over `/tmp`, which covers any mountpoint below it and makes the mount layer
+/// remount a path that no longer resolves to the FUSE mount. Two concurrent
+/// Runs then poison each other's setup with `EINVAL`.
+///
+/// # Errors
+/// Returns a clear error when `HOME` is unset, empty, relative, or cannot be
+/// resolved.
+pub fn canonical_views_root() -> Result<PathBuf, String> {
+    canonical_data_root("views", "filtered view")
+}
+
 /// Resolve the canonical daemon-run root at `$HOME/.local/share/agentbox/runs`.
 ///
 /// A daemon Run is host-side state, so it uses the same component-by-component
