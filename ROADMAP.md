@@ -42,8 +42,8 @@ hidden `.env*` files and the WSL `/mnt` guard (issue #4) is done, with hostile
 tests for each. Hard resource limits and budget guards (issue #5) are done:
 default wall, memory, CPU, file-size and output caps, per-run overrides, an
 explicit unlimited request, a distinct 123 exit code, and hostile tests for
-fork bombs, infinite loops, memory bombs and huge files. The remaining P0 item
-is the full hostile suite.
+fork bombs, infinite loops, memory bombs and huge files. The full hostile suite
+and `git`/`python`/`cargo` positives are done in #15; P0 is complete.
 
 ## P1: Borrowed from Docker Sandboxes (weeks 3 to 5)
 
@@ -114,8 +114,8 @@ These are the parts that translate to a lightweight design.
 | Learning mode (done in #14) | Read-only suggestions from observable events and bundled Preset/Stack data; no silent-denial inference | M |
 | Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
 | Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
-| Honeypot canaries | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Great demo against prompt injection. Detection is the hard part, so document its limits | M |
-| Output sanitization | Strip terminal escape sequences from child output before display | S |
+| Honeypot canaries (deferred in #1) | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Deferred until reliable read detection exists | M |
+| Output sanitization (done) | Strip terminal escape sequences from child output before display | S |
 | Daemon mode + `attach` (done in #13) | `daemon` starts a supervised Run that survives CLI exit; `attach` replays and tails its journal; `stop` kills the whole tree | L |
 
 ## P3: Stretch goals
