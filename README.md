@@ -139,6 +139,132 @@ gate in CI or in a container entrypoint.
 | `bwrap: ... remount ...: Invalid argument` on Ubuntu 26.04 | bubblewrap 0.11 cannot re-flag the FUSE bind ([issue #17](https://github.com/hamzahraihan/agentbox/issues/17)) | run on 24.04 until it is fixed |
 | `landlock: ABI 0 (unavailable)` although the kernel supports it | `agentbox-landlock` is not next to `agentbox` | reinstall both binaries together |
 
+## How it works
+
+A Run has three phases: work out what the sandbox should look like, build it, and
+then watch the process inside it until it exits.
+
+### The mental model
+
+The child sees a normal Linux filesystem, but almost all of it is read-only or
+absent. Exactly one directory is writable: the project folder, mounted at the same
+path it has on the host.
+
+```
+inside the sandbox
+  /                     read-only copy of the host root
+  <project>             the only writable directory
+    .env*               does not exist: open, stat and listing all fail
+    .git/hooks          read-only, although the rest of the project is writable
+    .git/config         read-only
+    .vscode/  .envrc    read-only
+    .github/workflows/  read-only
+  /tmp                  private tmpfs, thrown away with the Run
+  $HOME                 private directory, thrown away with the Run
+  ~/.ssh  ~/.aws        empty
+  ~/.gnupg  ~/.config/gh  empty
+  /mnt/*                empty under WSL, unless --allow-mnt
+  network               no route out, unless --net on|install|proxy
+```
+
+Everything the child writes outside `<project>` disappears when the Run ends.
+
+### The process stack
+
+```
+agentbox (host)
+   │
+   │  before spawning: setrlimit(memory, CPU, file size), join cgroup pids.max
+   ▼
+bubblewrap                 PID 1 in new PID, IPC, UTS and network namespaces
+   │                       --ro-bind / /   --bind <project>   --tmpfs /tmp
+   │                       --die-with-parent
+   ▼
+agentbox-landlock          applies the Landlock ruleset to itself
+   │
+   ▼
+your command               scrubbed environment, rlimits inherited
+```
+
+Each layer covers a gap the others cannot, which is why the default backend is
+`strict` and refuses to start when a layer is missing:
+
+| Layer | Enforces | Cannot enforce |
+|---|---|---|
+| bubblewrap | namespaces, the mount map, network isolation, `--die-with-parent` | filesystem rules for paths opened before it starts |
+| Landlock | per-path read and write rules, then no capabilities | network, namespaces |
+| runner | rlimits, the output cap, budgets, the process cgroup, the timeout, snapshots | anything the kernel does not expose |
+
+### The life of a Run
+
+```
+agentbox run --project ~/app -- claude
+   │
+   ├─ resolve    flags + config + preset + stack + defaults ─► Policy
+   │             plan the layers; refuse anything that cannot be enforced
+   │
+   ├─ prepare    creating the sandbox home
+   │             recording the project HEAD
+   │             copying the project into an overlay       (--overlay only)
+   │             mounting the filtered project view        (hides .env*)
+   │
+   ├─ snapshot   full-tree copy under ~/.local/share/agentbox/snapshots
+   │
+   ├─ spawn      bubblewrap ─► agentbox-landlock ─► your command
+   │
+   ├─ watch      stdout and stderr events · budget poll every 200 ms · timeout
+   │
+   └─ exit       child's code · 123 limit hit · 124 timeout · 125 setup error
+```
+
+Preparation is bounded: if a stage does not finish within 300 seconds the Run is
+abandoned with exit 125 and the stage that hung. In the TUI each stage is drawn
+as it happens.
+
+### Where agentbox keeps its data
+
+Everything lives outside the project, so a sandboxed child cannot rewrite its own
+history or its own rules.
+
+```
+$HOME/.local/share/agentbox/
+├── snapshots/<project-key>/<run-id>/
+│     tree/                    the project as it was, minus .git and .env*
+│     metadata.toml             project path, run id, start time, HEAD, backend
+├── overlays/<project-key>/<run-id>/
+│     base/                    pristine baseline
+│     work/                    what the child changes
+│     metadata.toml
+├── views/agentbox-view-<pid>-<nanos>/   live FUSE mount, removed with the Run
+└── runs/<project-key>/<run-id>/
+      status.json              state, supervisor and root pids, final exit code
+      journal.jsonl            versioned events, one per line
+      supervisor.log
+
+$HOME/.config/agentbox/
+├── config.toml                the Policy file
+└── violations.jsonl           append-only limit-hit log
+```
+
+`<project-key>` is the sanitized project basename plus 16 hex digits of a hash of
+the canonical path. `<run-id>` is a zero-padded nanosecond timestamp plus the
+process id, so directories sort in run order. Snapshots are pruned to the last ten
+per project.
+
+### Overlay, diff and apply
+
+```
+<project> ──capture──► overlays/<key>/<run-id>/base/    pristine baseline
+                            │
+                            └──copy──► .../work/        the child writes here
+                                           │
+                       agentbox diff   ◄────┤  M/A/D per file, [protected],
+                                           │  [suspicious: reason]
+                       agentbox apply  ◄────┘  merge into <project>
+                                              conflict   ─► exit 2, write nothing
+                                              protected  ─► exit 125, refuse
+```
+
 ## Usage
 
 ```sh
