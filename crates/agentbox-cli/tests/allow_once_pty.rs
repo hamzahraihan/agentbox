@@ -225,7 +225,8 @@ fn tui_approval_requires_confirmation_and_restarts_once() {
     let mut session = Session::start(&fixture, "approve");
     assert!(
         wait_for_file(&session.typescript, "Allow once?"),
-        "the TUI never showed the approval modal"
+        "the TUI never showed the approval modal; screen:\n{}",
+        session.screen()
     );
     let modal = session.screen();
     assert!(
@@ -266,7 +267,8 @@ fn tui_decline_does_not_restart_the_run() {
     let mut session = Session::start(&fixture, "decline");
     assert!(
         wait_for_file(&session.typescript, "Allow once?"),
-        "the TUI never showed the approval modal"
+        "the TUI never showed the approval modal; screen:\n{}",
+        session.screen()
     );
     session.press(b'n');
     assert!(session.wait_exit(), "the TUI did not exit after declining");
