@@ -124,10 +124,15 @@ The TUI is a subcommand in `agentbox-cli`, not a separate crate.
 
 Run `./scripts/check.sh` before every commit. The `.githooks/pre-commit`
 hook runs `./scripts/check-fast.sh` when enabled with
-`git config core.hooksPath .githooks`: formatting, a process-signal guard,
-clippy and unit tests only, so a flaky FUSE integration test cannot block a
-commit. `.github/workflows/check.yml` runs the full suite on push and pull
-requests.
+`git config core.hooksPath .githooks`: formatting, process-signal, ignored-test,
+executable-bit and commit-identity guards, clippy and unit tests only, so a
+flaky FUSE integration test cannot block a commit. `.github/workflows/check.yml`
+runs the full suite on push and pull requests.
+
+Commit identity comes from global config only. A local `[user]` block outranks
+it, so a stray `git config user.name t` silently authors every later commit
+under a placeholder GitHub cannot attribute; `scripts/check-identity.sh` fails
+the check when one exists.
 
 Run commits from WSL: `wsl.exe -d Ubuntu-24.04 -- bash -lc 'cd "$HOME/projects/agentbox" && git commit ...'`.
 Invoking the hook through PowerShell on the UNC path uses the Windows linker
