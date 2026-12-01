@@ -130,8 +130,12 @@ pub struct Policy {
     pub proxy: ProxySettings,
     /// Optional timeout for the sandboxed process.
     pub timeout: Option<Duration>,
-    /// Temporary home directory mounted as `HOME` inside the sandbox.
+    /// Path of the temporary home mounted as `HOME` inside the sandbox.
+    /// Computed by [`Policy::new`], created by [`Policy::activate_sandbox_home`]
+    /// before the Run, and removed when the policy is dropped.
     pub sandbox_home: PathBuf,
+    /// Whether `sandbox_home` was created and therefore needs cleanup on drop.
+    sandbox_home_active: bool,
     /// Existing project paths that must stay read-only.
     pub protected: Vec<PathBuf>,
     /// Filtered project view mounted over the project path, when in use.
@@ -219,13 +223,14 @@ pub fn validate_project_root(project: &Path) -> Result<(), CoreError> {
 }
 
 impl Policy {
-    /// Build a policy for *project*, canonicalizing the path and creating a
-    /// fresh temporary sandbox home under the system temp directory.
+    /// Build a policy for *project*, canonicalizing the path and computing the
+    /// path of a fresh temporary sandbox home under the system temp directory.
+    /// The directory is not created yet: call [`Policy::activate_sandbox_home`]
+    /// before handing the policy to a backend.
     ///
     /// Fails with [`CoreError::ProjectRootRefused`] when *project* cannot be
     /// canonicalized, resolves to `/`, to the user's home, to an ancestor of
-    /// that home, or to a root that contains home directories. Fails with
-    /// [`CoreError::SandboxHome`] when the temporary home cannot be created.
+    /// that home, or to a root that contains home directories.
     pub fn new(project: impl AsRef<Path>, settings: &Settings) -> Result<Policy, CoreError> {
         let project = canonicalize_project(project.as_ref())?;
         validate_project_root(&project)?;
@@ -261,7 +266,6 @@ impl Policy {
             std::process::id(),
             nanos_since_epoch()
         ));
-        std::fs::create_dir_all(&sandbox_home).map_err(CoreError::SandboxHome)?;
 
         Ok(Policy {
             project,
@@ -269,6 +273,7 @@ impl Policy {
             proxy: settings.proxy.clone(),
             timeout: settings.timeout,
             sandbox_home,
+            sandbox_home_active: false,
             protected,
             project_view: None,
             view_is_fuse: false,
@@ -284,10 +289,28 @@ impl Policy {
             max_processes_spawned: settings.max_processes_spawned,
         })
     }
+
+    /// Create the temporary sandbox home computed by [`Policy::new`].
+    ///
+    /// Must be called before the policy is handed to a backend, which mounts
+    /// this directory as `HOME`. Repeated calls are harmless. The directory is
+    /// removed when the policy is dropped. Fails with [`CoreError::SandboxHome`]
+    /// when the directory cannot be created.
+    pub fn activate_sandbox_home(&mut self) -> Result<(), CoreError> {
+        if self.sandbox_home_active {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.sandbox_home).map_err(CoreError::SandboxHome)?;
+        self.sandbox_home_active = true;
+        Ok(())
+    }
 }
 
 impl Drop for Policy {
     fn drop(&mut self) {
+        if !self.sandbox_home_active {
+            return;
+        }
         if let Err(err) = std::fs::remove_dir_all(&self.sandbox_home) {
             tracing::debug!(
                 error = %err,

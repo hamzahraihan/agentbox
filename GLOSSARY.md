@@ -8,6 +8,10 @@ agentbox runs a command in a restricted environment so it can only change the pr
 A single sandboxed execution of a command under one policy.
 _Avoid_: sandbox session, invocation
 
+**Run request**:
+A caller's description of a Run, resolved into the Policy, backend plan, Snapshot placement and notices that the launching CLI uses to start it. Resolving creates no processes and no filesystem state; starting the Run does.
+_Avoid_: validation, validated request
+
 **Project folder**:
 The directory a run is permitted to modify; the folder agentbox was started in.
 _Avoid_: workspace, working directory

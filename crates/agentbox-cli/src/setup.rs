@@ -15,7 +15,7 @@ use crate::data_dir::{self, canonical_snapshots_root, project_snapshots_dir, run
 use crate::fuse_view;
 
 /// Flags shared by `run` and `tui`.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct RunFlags {
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -82,11 +82,40 @@ impl Drop for PreparedRun {
     }
 }
 
-/// Validate a Run request without owning any process or filesystem state.
-///
-/// A `daemon` caller uses this before detaching; `prepare` stays in the
-/// supervisor so the supervisor owns the filtered view and its watchdog.
-pub fn validate(flags: &RunFlags) -> Result<(PathBuf, Vec<String>), String> {
+/// A Run request resolved into the data needed to start it: the effective
+/// policy, enforced backend plan, planned snapshot, notices about weakened
+/// defaults, and the overlay/filter choices. Resolving creates no processes
+/// and no filesystem state; [`prepare`] performs those effects.
+#[derive(Debug)]
+pub struct ResolvedRun {
+    /// Effective policy, with protected paths rebased for an overlay when
+    /// requested. Its sandbox home is not created until [`prepare`] runs.
+    pub policy: Policy,
+    /// Backend layers that will actually be enforced.
+    pub plan: RunPlan,
+    /// Snapshot planned for the Run. `head` is filled in by [`prepare`].
+    pub snapshot: SnapshotRequest,
+    /// Notices describing every default that was weakened.
+    pub notices: Vec<String>,
+    /// Whether the filtered project view is needed to hide `.env*` files.
+    pub hide_dotenv: bool,
+    /// Overlay run directory when `--overlay` was requested, else `None`.
+    /// Kept separate from `Policy::project_view`, which also carries the
+    /// filtered FUSE view, so [`prepare`] never mistakes one for the other.
+    pub overlay_run_dir: Option<PathBuf>,
+}
+
+/// A host probe for backend availability. Tests supply a fake.
+pub type PlanProbe = fn(BackendKind, bool) -> Result<RunPlan, String>;
+
+/// The production probe: ask the host which isolation layers are available.
+pub fn host_plan_probe(kind: BackendKind, best_effort: bool) -> Result<RunPlan, String> {
+    plan(kind, best_effort).map_err(|err| err.to_string())
+}
+
+/// Resolve one Run request into policy data. This creates no processes and no
+/// filesystem state; [`prepare`] performs those effects.
+pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, String> {
     let project = flags.project.clone().unwrap_or_else(|| PathBuf::from("."));
     let best_effort = if flags.no_best_effort {
         Some(false)
@@ -114,8 +143,8 @@ pub fn validate(flags: &RunFlags) -> Result<(PathBuf, Vec<String>), String> {
     };
     let (settings, notices) =
         resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;
-    let policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
-    let enforced = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
+    let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
+    let enforced = probe(settings.backend, settings.best_effort)?;
     if matches!(settings.network, NetworkMode::Install | NetworkMode::Proxy)
         && !enforced.layers.contains(&BackendKind::Bubblewrap)
     {
@@ -124,6 +153,7 @@ pub fn validate(flags: &RunFlags) -> Result<(PathBuf, Vec<String>), String> {
                 .to_string(),
         );
     }
+
     let global_root = canonical_snapshots_root()?;
     let retention_root = project_snapshots_dir(&policy.project)?;
     if global_root.starts_with(&policy.project) || retention_root.starts_with(&policy.project) {
@@ -133,80 +163,12 @@ pub fn validate(flags: &RunFlags) -> Result<(PathBuf, Vec<String>), String> {
             policy.project.display()
         ));
     }
-    Ok((policy.project.clone(), notices))
-}
-
-/// Apply the Policy layers and mount the filtered view if required.
-pub fn prepare(
-    flags: RunFlags,
-    command: Vec<String>,
-    events: Option<mpsc::UnboundedSender<Event>>,
-) -> Result<PreparedRun, String> {
-    let project = flags.project.unwrap_or_else(|| PathBuf::from("."));
-    let best_effort = if flags.no_best_effort {
-        Some(false)
-    } else if flags.best_effort {
-        Some(true)
-    } else {
-        None
-    };
-    let overrides = CliOverrides {
-        net: flags.net,
-        timeout: flags.timeout,
-        backend: flags.backend,
-        best_effort,
-        allow_dotenv: flags.allow_dotenv.then_some(true),
-        allow_mnt: flags.allow_mnt.then_some(true),
-        memory_limit: flags.memory_limit,
-        cpu_limit: flags.cpu_limit,
-        process_limit: flags.process_limit,
-        file_size_limit: flags.file_size_limit,
-        output_size_limit: flags.output_size_limit,
-        max_files_changed: flags.max_files_changed,
-        max_processes_spawned: flags.max_processes_spawned,
-        agent: flags.agent,
-        stack: flags.stack,
-    };
-
-    let (settings, notices) =
-        resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;
-    for notice in notices {
-        eprintln!("agentbox: {notice}");
-    }
-    let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
-    let plan = plan(settings.backend, settings.best_effort).map_err(|err| err.to_string())?;
-    if matches!(settings.network, NetworkMode::Install | NetworkMode::Proxy)
-        && !plan.layers.contains(&BackendKind::Bubblewrap)
-    {
-        return Err(
-            "--net install/proxy requires the bubblewrap network namespace; landlock alone cannot isolate the network"
-                .to_string(),
-        );
-    }
-    for reason in &plan.unenforced {
-        eprintln!("agentbox: not enforced: {reason}");
-    }
-    if !plan.layers.contains(&BackendKind::Bubblewrap) {
-        eprintln!("agentbox: not enforced: private /tmp and network namespaces");
-    }
-    let _ = std::io::stderr().flush();
-
-    let backend_name = match plan.layers.as_slice() {
+    let backend_name = match enforced.layers.as_slice() {
         [BackendKind::Bubblewrap, BackendKind::Landlock] => BackendKind::Strict.as_str(),
         [BackendKind::Bubblewrap] => BackendKind::Bubblewrap.as_str(),
         [BackendKind::Landlock] => BackendKind::Landlock.as_str(),
         other => return Err(format!("unexpected backend layer stack: {other:?}")),
     };
-
-    let global_root = canonical_snapshots_root()?;
-    let retention_root = project_snapshots_dir(&policy.project)?;
-    if global_root.starts_with(&policy.project) || retention_root.starts_with(&policy.project) {
-        return Err(format!(
-            "snapshot directory {} resolves inside the project {}; refusing to run",
-            retention_root.display(),
-            policy.project.display()
-        ));
-    }
     let id = run_id();
     let started_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -219,20 +181,13 @@ pub fn prepare(
         retain: 10,
         run_id: id.clone(),
         started_at,
-        head: git_head(&policy.project),
+        // Captured by `prepare`, so a request that never starts spawns no git.
+        head: None,
         backend: Some(backend_name.to_owned()),
     };
 
-    if flags.overlay {
+    let overlay_run_dir = if flags.overlay {
         let run_dir = data_dir::overlay_run_dir(&policy.project, &id)?;
-        agentbox_core::overlay::create(
-            &policy.project,
-            &run_dir,
-            &id,
-            snapshot.head.clone(),
-            Some(backend_name.to_owned()),
-        )
-        .map_err(|err| err.to_string())?;
         let work = run_dir.join("work");
         let mut rebased = Vec::with_capacity(policy.protected.len());
         for path in &policy.protected {
@@ -247,11 +202,69 @@ pub fn prepare(
         }
         policy.protected = rebased;
         policy.project_view = Some(work);
+        Some(run_dir)
+    } else {
+        None
+    };
+
+    Ok(ResolvedRun {
+        policy,
+        plan: enforced,
+        snapshot,
+        notices,
+        hide_dotenv: !settings.allow_dotenv && !flags.overlay,
+        overlay_run_dir,
+    })
+}
+
+/// Render a Run request's notices once, from the launching CLI.
+pub fn report_notices(notices: &[String]) {
+    for notice in notices {
+        eprintln!("agentbox: {notice}");
+    }
+}
+
+/// Start a resolved Run: copy the Overlay and mount the filtered view if required.
+pub fn prepare(
+    resolved: ResolvedRun,
+    command: Vec<String>,
+    events: Option<mpsc::UnboundedSender<Event>>,
+) -> Result<PreparedRun, String> {
+    let ResolvedRun {
+        mut policy,
+        plan,
+        mut snapshot,
+        hide_dotenv,
+        overlay_run_dir,
+        ..
+    } = resolved;
+    policy
+        .activate_sandbox_home()
+        .map_err(|err| err.to_string())?;
+    snapshot.head = git_head(&policy.project);
+    for reason in &plan.unenforced {
+        eprintln!("agentbox: not enforced: {reason}");
+    }
+    if !plan.layers.contains(&BackendKind::Bubblewrap) {
+        eprintln!("agentbox: not enforced: private /tmp and network namespaces");
+    }
+    let _ = std::io::stderr().flush();
+
+    if let Some(run_dir) = overlay_run_dir {
+        let id = &snapshot.run_id;
+        agentbox_core::overlay::create(
+            &policy.project,
+            &run_dir,
+            id,
+            snapshot.head.clone(),
+            snapshot.backend.clone(),
+        )
+        .map_err(|err| err.to_string())?;
         eprintln!("agentbox: overlay: running against a copy {id}; .env* files are excluded");
     }
 
     let mut view = None;
-    if !settings.allow_dotenv && !flags.overlay {
+    if hide_dotenv {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
@@ -290,7 +303,6 @@ pub fn prepare(
         view,
     })
 }
-
 /// Map a Run outcome to the CLI exit code.
 pub fn exit_code(outcome: &RunOutcome) -> i32 {
     if outcome.limit_hit {
@@ -412,4 +424,158 @@ pub fn watchdog(mountpoint: PathBuf) -> i32 {
     }
     let _ = std::fs::remove_dir(&mountpoint);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    fn strict_probe(_kind: BackendKind, _best_effort: bool) -> Result<RunPlan, String> {
+        Ok(RunPlan {
+            layers: vec![BackendKind::Bubblewrap, BackendKind::Landlock],
+            unenforced: Vec::new(),
+            statuses: Vec::new(),
+        })
+    }
+
+    fn landlock_probe(_kind: BackendKind, _best_effort: bool) -> Result<RunPlan, String> {
+        Ok(RunPlan {
+            layers: vec![BackendKind::Landlock],
+            unenforced: vec!["bubblewrap: not enforced".to_string()],
+            statuses: Vec::new(),
+        })
+    }
+
+    struct Fixture {
+        base: PathBuf,
+        config: PathBuf,
+        project: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let unique = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let base = PathBuf::from("/var/tmp").join(format!(
+                "agentbox-resolve-test-{}-{unique}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let config = base.join("config.toml");
+            let project = base.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            // Supplying --config keeps these tests independent of the process
+            // HOME, which other test modules in this binary may also read.
+            std::fs::write(
+                &config,
+                "[proxy]\nallow = [\"api.example.com\"]\ndeny = []\n\n\
+                 [credentials.MY_API_KEY]\nhost = \"api.example.com\"\nheader = \"Authorization\"\n\
+                 value = \"fixture-secret\"\nbase_url_env = \"MY_BASE_URL\"\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+            std::fs::write(project.join("notes.txt"), "ok").unwrap();
+            Self {
+                base,
+                config,
+                project,
+            }
+        }
+
+        fn flags(&self) -> RunFlags {
+            RunFlags {
+                project: Some(self.project.clone()),
+                config: Some(self.config.clone()),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn resolve_places_the_snapshot_outside_the_project() {
+        let fixture = Fixture::new();
+        let mut flags = fixture.flags();
+        flags.memory_limit = Some(0);
+        let resolved = resolve_run(&flags, strict_probe).unwrap();
+
+        assert_eq!(
+            resolved.policy.project,
+            fixture.project.canonicalize().unwrap()
+        );
+        assert!(!resolved
+            .snapshot
+            .final_dir
+            .starts_with(&resolved.policy.project));
+        assert!(resolved.snapshot.retention_root.is_absolute());
+        assert!(!resolved
+            .snapshot
+            .retention_root
+            .starts_with(&resolved.policy.project));
+        assert!(resolved.hide_dotenv);
+        assert_eq!(
+            resolved
+                .notices
+                .iter()
+                .filter(|notice| *notice == "policy opt-out: memory limit is unlimited")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn resolve_rebases_protected_paths_for_an_overlay() {
+        let fixture = Fixture::new();
+        let mut flags = fixture.flags();
+        flags.overlay = true;
+        let resolved = resolve_run(&flags, strict_probe).unwrap();
+
+        let run_dir =
+            data_dir::overlay_run_dir(&resolved.policy.project, &resolved.snapshot.run_id).unwrap();
+        let work = run_dir.join("work");
+        assert_eq!(resolved.overlay_run_dir.as_deref(), Some(run_dir.as_path()));
+        assert_eq!(
+            resolved.policy.project_view.as_deref(),
+            Some(work.as_path())
+        );
+        assert!(resolved
+            .policy
+            .protected
+            .iter()
+            .any(|path| path == &work.join(".git/hooks")));
+        assert!(!resolved.hide_dotenv);
+    }
+
+    #[test]
+    fn resolve_rejects_a_proxy_request_when_the_probe_has_no_bubblewrap() {
+        let fixture = Fixture::new();
+        let mut flags = fixture.flags();
+        flags.net = Some("proxy".to_string());
+        let err = resolve_run(&flags, landlock_probe).unwrap_err();
+        assert!(
+            err.contains("requires the bubblewrap network namespace"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_uses_the_injected_probe_for_the_backend_plan() {
+        let fixture = Fixture::new();
+        let resolved = resolve_run(&fixture.flags(), landlock_probe).unwrap();
+        let layers: Vec<&str> = resolved
+            .plan
+            .layers
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
+        assert_eq!(layers, vec!["landlock"]);
+        assert_eq!(resolved.snapshot.backend.as_deref(), Some("landlock"));
+    }
 }

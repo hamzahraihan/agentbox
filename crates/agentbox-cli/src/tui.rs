@@ -162,7 +162,12 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     let restart_flags = flags.clone();
     let restart_command = command.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-    let prepared = match setup::prepare(flags, command, Some(tx.clone())) {
+    let resolved = match setup::resolve_run(&flags, setup::host_plan_probe) {
+        Ok(resolved) => resolved,
+        Err(err) => return crate::fail(&err),
+    };
+    setup::report_notices(&resolved.notices);
+    let prepared = match setup::prepare(resolved, command, Some(tx.clone())) {
         Ok(prepared) => prepared,
         Err(err) => return crate::fail(&err),
     };
@@ -224,8 +229,17 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                             let mut approved = restart_flags.clone();
                             approved.allow_dotenv = true;
                             let (next_tx, next_rx) = mpsc::unbounded_channel::<Event>();
+                            let resolved =
+                                match setup::resolve_run(&approved, setup::host_plan_probe) {
+                                    Ok(resolved) => resolved,
+                                    Err(err) => {
+                                        eprintln!("agentbox: cannot restart Run: {err}");
+                                        continue;
+                                    }
+                                };
+                            setup::report_notices(&resolved.notices);
                             match setup::prepare(
-                                approved,
+                                resolved,
                                 restart_command.clone(),
                                 Some(next_tx.clone()),
                             ) {

@@ -50,13 +50,14 @@ fn publish(dir: &Path, mut status: RunStatus, error: Option<String>) -> Result<R
 
 /// Run the supervised child and persist its status and events.
 pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
-    let (project, _notices) = match setup::validate(&flags) {
-        Ok(result) => result,
+    let resolved = match setup::resolve_run(&flags, setup::host_plan_probe) {
+        Ok(resolved) => resolved,
         Err(err) => {
             eprintln!("agentbox: {err}");
             return 125;
         }
     };
+    let project = resolved.policy.project.clone();
     let dir = match daemon_run_dir(&project, &run_id) {
         Ok(dir) => dir,
         Err(err) => {
@@ -106,7 +107,7 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
         Ok::<(), String>(())
     });
 
-    let prepared = match setup::prepare(flags, command, Some(tx.clone())) {
+    let prepared = match setup::prepare(resolved, command, Some(tx.clone())) {
         Ok(prepared) => prepared,
         Err(err) => {
             let _ = publish(&dir, status, Some(err.clone()));

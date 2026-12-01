@@ -1,4 +1,4 @@
-//! Start daemon Runs: validate, publish state, then detach a supervisor.
+//! Start daemon Runs: resolve policy data, publish state, then detach a supervisor.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -72,13 +72,12 @@ fn start_supervisor(id: &str, project: &Path, log: &Path) -> Result<(u32, u64), 
 
 /// Launch a daemonized Run and print its run id on stdout.
 pub fn run(flags: RunFlags, command: Vec<String>) -> i32 {
-    let (project, notices) = match setup::validate(&flags) {
-        Ok(result) => result,
+    let resolved = match setup::resolve_run(&flags, setup::host_plan_probe) {
+        Ok(resolved) => resolved,
         Err(err) => return crate::fail(&err),
     };
-    for notice in notices {
-        eprintln!("agentbox: {notice}");
-    }
+    setup::report_notices(&resolved.notices);
+    let project = resolved.policy.project.clone();
     let _ = std::io::stderr().flush();
     let id = run_id();
     let dir = match daemon_run_dir(&project, &id) {

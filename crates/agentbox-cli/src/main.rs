@@ -161,7 +161,12 @@ async fn main() {
 
 async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     let json = flags.json;
-    let prepared = match setup::prepare(flags, command, None) {
+    let resolved = match setup::resolve_run(&flags, setup::host_plan_probe) {
+        Ok(resolved) => resolved,
+        Err(err) => return fail(&err),
+    };
+    setup::report_notices(&resolved.notices);
+    let prepared = match setup::prepare(resolved, command, None) {
         Ok(prepared) => prepared,
         Err(err) => return fail(&err),
     };
