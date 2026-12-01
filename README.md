@@ -281,7 +281,30 @@ agentbox learn --project <dir>
 agentbox tui --project <dir> [flags] -- <command...>
 ```
 
-`run` flags:
+You rarely need to change anything: the defaults are the strict ones, and a Run
+starts in the current directory when `--project` is omitted.
+
+### Everyday recipes
+
+```sh
+# run a test suite with no network and no writes outside the project
+agentbox run --project ~/app -- npm test
+
+# run an agent with the preset for its read paths and hostnames
+agentbox run --project ~/app --agent claude-code -- claude
+
+# try a destructive command against a throwaway copy
+agentbox run --project ~/app --overlay -- rm -rf src
+
+# start a long run in the background, then watch it later
+agentbox daemon --project ~/app -- ./build.sh
+agentbox attach --project ~/app
+
+# see what the sandbox refused or capped
+agentbox log --project ~/app --violations
+```
+
+### `run` and `tui` flags
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -316,43 +339,54 @@ RLIMIT_NPROC is deliberately not used, because it is per user account and would
 cap unrelated runs.
 
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
-stderr. The child's exit code is passed through; `123` means a limit or budget
-was hit, `124` means timeout, `125` means a setup or policy error such as a
-missing `bwrap`. `diff` and `apply` have their own exit codes, listed in
-[Overlay and apply](#overlay-and-apply); the run exit codes above are unchanged.
-`daemon`, `attach` and `stop` have their own codes, listed in
-[Daemon Runs, attach and stop](#daemon-runs-attach-and-stop). `learn` exits `0`
-after printing suggestions, `1` for an I/O or formatting failure, and `125` for
-a refused project root or an unreadable Policy file.
+stderr, so a Run can be piped like any other command.
+
+### Exit codes
+
+| Command | Codes | Meaning |
+|---|---|---|
+| `run`, `tui`, the child of `daemon` | 0-122 | the child's own exit code, passed through unchanged |
+| | 123 | a resource limit or budget was hit |
+| | 124 | the wall-clock timeout elapsed |
+| | 125 | setup or Policy error: missing `bwrap`, refused project root, unmountable view, required layer unavailable |
+| `doctor` | 0, 125 | bubblewrap usable, bubblewrap missing |
+| `diff` | 0, 2, 125, 1 | printed, no overlay, refused project or bad metadata, I/O failure |
+| `apply` | 0, 2, 125, 1 | merged, conflict or no overlay, refused project or protected change, I/O failure |
+| `undo` | 0, 2, 125, 1 | restored, no snapshot, refused project or bad metadata, I/O failure |
+| `daemon` | 0, 125 | supervisor ready and run id printed, setup error |
+| `attach`, `stop` | 0, 2, 125, 1 | done, no matching Run, refused project or bad metadata, I/O failure |
+| `learn` | 0, 1, 125 | suggestions printed, I/O or formatting failure, refused project or unreadable Policy file |
 
 A required layer that cannot be applied is a setup error (exit 125) naming the
 missing protection. Explicitly selecting one layer prints what the other does
 not enforce.
 
-`doctor` reports the kernel version, bubblewrap availability and version, the
-Landlock ABI, and whether WSL was detected.
+`doctor` prints the kernel, bubblewrap, Landlock and WSL status; see
+[Check the host](#check-the-host) for what each line means.
+
+### The TUI
 
 `agentbox tui --project <dir> [flags] -- <command...>` starts a Run and shows
 live Runs, Violations and Limit hits. It accepts the same flags as `run`,
 including `--agent` and `--stack`. `q` or `Esc` quits the view.
 
-Preparation (sandbox home, project HEAD, overlay copy, filtered view mount) runs
-on a worker thread while the TUI draws a "Preparing sandbox" screen naming the
-current stage and the time left before it gives up, so a slow mount or copy is
-visible rather than a blank terminal. Preparation is abandoned with exit code
-`125` after 300 seconds.
+While the sandbox is being prepared, the TUI draws a `Preparing sandbox` screen
+naming the current stage and the time left, so a slow mount or copy is visible
+instead of a blank terminal.
 
 When the TUI reports a hidden `.env*` denial, it stops the denied Run and asks
 for confirmation. The prompt names the one-Run Policy change
-(`allow_dotenv=true`) and warns that side effects from the denied Run may
-repeat. Only `y` starts a fresh Run with that opt-out; the config file is never
-changed and the next Run is strict again. Kernel-level EACCES denials from
-bubblewrap or Landlock remain invisible.
+(`allow_dotenv=true`) and warns that side effects from the denied Run may repeat.
+Only `y` starts a fresh Run with that opt-out: the config file is never changed
+and the next Run is strict again. Kernel-level EACCES denials from bubblewrap or
+Landlock remain invisible.
+
+### Reading a Run's history
 
 `agentbox log --project <dir> [--tail]` prints one JSON object per line for
 that project's snapshots, newest first. Each object has `kind` (`"snapshot"`),
 `run_id`, `project`, `started_at`, `head` and `backend`; `head` and `backend`
-are null when the run did not record them. `--tail` shows only the newest 20.
+are null when the Run did not record them. `--tail` shows only the newest 20.
 Add `--violations` to print the violation list instead; `--tail` then shows the
 last 20 violations.
 
@@ -388,52 +422,57 @@ the sandboxed command cannot edit its own rules
 
 ## Isolation applied to a Run
 
-- A new session plus PID, IPC and UTS namespaces; `--die-with-parent` so the
-  kernel tears the namespace down if agentbox dies.
-- Network namespace isolation by default; `--net on` opts out for the whole Run
-  and gives the child full host network access.
-- `--net install` keeps the Run on loopback behind an enforcing proxy. An
-  in-sandbox forwarder on `127.0.0.1:3128` relays to a pathname Unix socket in
-  the sandbox `HOME`, and a host-side proxy exports that socket. The proxy
-  allows only fixed npm, PyPI and crates.io hosts and denies arbitrary hosts.
-  It injects no credentials. A Landlock-only Run is refused with exit 125.
-- `--net proxy` keeps the Run on the same loopback-only sole-route proxy, but
-  uses the configurable allow/denylist and credentials from the config file. It
-  requires bubblewrap and fails closed without it. See
-  [Credential proxy](#credential-proxy).
-- Empty child environment plus `PATH`, a sandbox-local `HOME`, `LANG` and
-  `TERM`. Inherited API keys are not passed through.
-- Read-only root filesystem with only the canonicalized project folder and the
-  sandbox-local `HOME` writable, plus a private `/tmp`.
-- Whole process tree killed on timeout or when the run is killed.
-- A strict Run also applies Landlock inside the bubblewrap namespace: the
-  `agentbox-landlock` helper restricts filesystem rights to read-only system
-  paths plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`,
-  then `exec`s the command. Landlock alone cannot isolate the network; a
-  detached watchdog with a parent-death signal kills the whole process tree if
-  agentbox is killed (`crates/agentbox-cli/tests/cleanup.rs`).
-- `.git/hooks`, `.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` are
-  read-only even though the rest of the project is writable. `.env*` entries are
-  hidden by a FUSE passthrough view of the project: open, stat and directory
-  listing all fail for them, while ordinary reads and writes reach the real
-  project folder. A Run refuses to start if the view cannot be mounted.
-- Under WSL, `/mnt/*` is hidden by default so Windows drives are unreachable.
-- A project containing a hard link is refused: a hard link inside the project
-  can alias a file outside it, so a write through the link would escape.
-- Hard limits are applied to the child before `exec`: 2 GiB of virtual memory,
-  60 CPU seconds, and 100 MiB per file. The runner cuts off total output at
-  10 MiB and stops the run when the files-changed or process budgets are
-  exceeded. Each hit emits a `limit_hit` event and exits 123.
+[How it works](#how-it-works) shows the shape; this is the exact list. This is
+process-level isolation, not a microVM: read the
+[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
 
-A Landlock-only Run applies the same mount protections through the helper's
-private user/mount and PID namespaces, then drops all capabilities so the
-command cannot unmount them. It does not get a writable `/tmp` or a network
-namespace, and the helper dies with its parent;
-`doctor` and the run notices report what is missing. The filtered view needs
-`/dev/fuse` and `fusermount3`; it uses `fuser`'s pure-Rust ABI, not libfuse.
-agentbox unmounts it when the Run ends; a detached watchdog also unmounts it if
-agentbox is killed with `SIGKILL`. Opting out with `--allow-dotenv` or
-`--allow-mnt` (or the matching config keys) is always reported on stderr.
+**Process.** A new session plus PID, IPC and UTS namespaces, and
+`--die-with-parent`. The whole tree is killed on timeout or when the Run is
+killed. A Landlock-only Run uses a parent-death watchdog instead, so a `SIGKILL`
+on agentbox still takes the tree down (`crates/agentbox-cli/tests/cleanup.rs`).
+
+**Network.** Isolated by default. `--net on` opts out for the whole Run and gives
+the child full host access. `--net install` keeps the Run on loopback behind an
+enforcing proxy: an in-sandbox forwarder on `127.0.0.1:3128` relays to a pathname
+Unix socket in the sandbox `HOME`, which a host-side proxy exports. Only fixed
+npm, PyPI and crates.io hosts are allowed, no credentials are injected, and a
+Landlock-only Run is refused with exit 125. `--net proxy` uses the same
+loopback-only route with the configurable allow/denylist and credentials from the
+config file; it requires bubblewrap and fails closed without it. See
+[Credential proxy](#credential-proxy).
+
+**Filesystem.** Read-only root; the canonicalized project folder and a
+sandbox-local `HOME` are writable, and `/tmp` is a private tmpfs. `.git/hooks`,
+`.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` stay read-only
+inside the project. `.env*` entries are invisible through a FUSE passthrough
+view: open, stat and directory listing all fail for them, while ordinary reads
+and writes reach the real project folder. A Run refuses to start if the view
+cannot be mounted. Under WSL, `/mnt/*` is hidden. A project containing a hard
+link is refused, because a hard link inside the project can alias a file outside
+it and a write through the link would escape.
+
+**Environment.** Empty, then `PATH`, a sandbox-local `HOME`, `LANG` and `TERM`.
+Inherited API keys are not passed through.
+
+**Layers.** A strict Run applies bubblewrap outside and Landlock inside: the
+`agentbox-landlock` helper restricts filesystem rights to read-only system paths
+plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`, then
+`exec`s the command. A Landlock-only Run applies the same mount protections
+through the helper's private user, mount and PID namespaces and drops all
+capabilities so the command cannot unmount them; it gets neither a writable
+`/tmp` nor a network namespace. `doctor` and the Run notices report what is
+missing.
+
+**Limits.** Applied to the child before `exec`: 2 GiB of virtual memory, 60 CPU
+seconds, 100 MiB per file. The runner cuts total output at 10 MiB and stops the
+Run when the files-changed or process budget is exceeded. Each hit emits a
+`limit_hit` event and exits 123.
+
+**The filtered view.** It needs `/dev/fuse` and `fusermount3` and uses `fuser`'s
+pure-Rust ABI, not libfuse. agentbox unmounts it when the Run ends, and a
+detached watchdog unmounts it if agentbox is killed with `SIGKILL`. Opting out
+with `--allow-dotenv` or `--allow-mnt` (or the matching config keys) is always
+reported on stderr.
 
 ## Credential proxy
 
@@ -506,9 +545,7 @@ from a snapshot. Without `--snapshot`, it picks the newest snapshot for the
 project; `--snapshot latest` does the same, and `--snapshot <run-id>` selects
 that run id. Undo restores files only. It records the pre-run git HEAD and
 warns on stderr when commits happened during the run, but never rewrites git
-history. It never restores or removes `.git` or `.env*` entries. Undo exits 0
-on success, 2 when no snapshot matches, 125 when the project root or snapshot
-metadata is refused, and 1 for any I/O or restore failure.
+history. It never restores or removes `.git` or `.env*` entries.
 
 A sandboxed child cannot modify or delete its own snapshots under either the
 `strict` or the `landlock` backend, including through a symlink from the
@@ -535,9 +572,7 @@ process-level isolation, not a microVM; see the
 `agentbox diff --project <dir> [--overlay <run-id>|latest]` prints one line per
 changed file, sorted: `M <rel>` for modified files, `A <rel>` for added files,
 and `D <rel>` for deleted files. A protected path gets ` [protected]`. Another
-execute-later file gets ` [suspicious: <reason>]`. `diff` exits 0 after
-printing, 2 when no overlay exists, 125 when the project root or overlay
-metadata is refused, and 1 for an I/O failure.
+execute-later file gets ` [suspicious: <reason>]`.
 
 `agentbox apply --project <dir> [--overlay <run-id>|latest]` merges the work
 copy into the live project folder. Without `--overlay`, it picks the newest
@@ -549,9 +584,7 @@ conflict, edit the live file so its content and executable mode match the work
 version, then run
 plain `apply` again. It then succeeds and merges the remaining overlay-only
 files. `apply` never merges protected or suspicious changes from the work copy:
-it refuses with exit 125 and names the path. Its exit codes are 0 for success,
-2 for a conflict or no overlay, 125 for a refused project root, bad metadata,
-or a protected change, and 1 for an I/O failure.
+it refuses with exit 125 and names the path.
 
 ## Daemon Runs, attach and stop
 
@@ -586,9 +619,7 @@ terminal status. If the supervisor fails to acknowledge within five seconds,
 `stop` verifies the recorded PID's start time, kills the tree and writes a
 `forced-stop` status. It exits 0 only after no descendant survives; Landlock-only
 Runs use a parent-death watchdog to kill the tree when agentbox dies, and `stop`
-also verifies descendants through `/proc` (`tests/cleanup.rs`, `tests/stop.rs`). `daemon` exits 0 once launched; `attach` and `stop` use 0 for
-success, 2 when no Run matches, 125 for a refused project or invalid metadata,
-and 1 for I/O failure.
+also verifies descendants through `/proc` (`tests/cleanup.rs`, `tests/stop.rs`).
 
 ## Presets and stack templates
 
