@@ -275,13 +275,16 @@ fn attach_denial_does_not_restart_the_daemon() {
     let (id, dir, _guard) =
         start_daemon(&fixture, &token, &["sh", "-c", "cat .env.secret; sleep 30"]);
     assert!(
-        poll_until(|| journal_text(&dir).contains("\"type\":\"denied\"")),
+        poll_until_with(PTY_DEADLINE, || journal_text(&dir)
+            .contains("\"type\":\"denied\"")),
         "the filtered view must report a denial"
     );
     let before = status(&dir).expect("status before attach");
     let mut session = AttachSession::start(&fixture, &id, "denied");
     assert!(
-        poll_until(|| session.raw().contains("attach cannot approve")),
+        poll_until_with(PTY_DEADLINE, || session
+            .raw()
+            .contains("attach cannot approve")),
         "attach must explain that it cannot approve a denial"
     );
     session.press(b'y');
