@@ -5,8 +5,9 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use common::{stderr, Fixture};
 
@@ -16,19 +17,57 @@ fn empty_path_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("create an empty PATH directory")
 }
 
-/// Copy the built `agentbox` binary into a fresh temp dir, alone.
+/// A single bare copy of the built `agentbox` binary, made once for the whole
+/// test binary and kept for its lifetime.
 ///
 /// The copied binary has no sibling `agentbox-landlock` next to it, and the
 /// fallback locations (`/usr/bin`, `/usr/local/bin`) hold no helper, so the
 /// Landlock backend is unavailable from the copy. `std::fs::copy` carries the
 /// source mode over; the explicit chmod makes the copy executable regardless.
-fn agentbox_copied_alone() -> (tempfile::TempDir, PathBuf) {
-    let temp = tempfile::tempdir().expect("create a temp dir for the copied binary");
-    let copy = temp.path().join("agentbox");
-    std::fs::copy(env!("CARGO_BIN_EXE_agentbox"), &copy).expect("copy the agentbox binary");
-    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755))
-        .expect("make the copied binary executable");
-    (temp, copy)
+///
+/// Copying once under a `OnceLock` also keeps two tests from copy-and-exec'ing
+/// in parallel. A fork in one thread can inherit the writable descriptor that
+/// another thread's `std::fs::copy` still holds, and the following `exec` then
+/// fails with `ETXTBSY` ("Text file busy").
+fn agentbox_copied_alone() -> &'static Path {
+    static COPY: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    let (_temp, binary) = COPY.get_or_init(|| {
+        let temp = tempfile::tempdir().expect("create a temp dir for the copied binary");
+        let copy = temp.path().join("agentbox");
+        std::fs::copy(env!("CARGO_BIN_EXE_agentbox"), &copy).expect("copy the agentbox binary");
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755))
+            .expect("make the copied binary executable");
+        (temp, copy)
+    });
+    binary.as_path()
+}
+
+/// Execute the copied binary, retrying the transient `ETXTBSY` ("Text file
+/// busy") race.
+///
+/// A `fork` in another test thread can briefly inherit the writable descriptor
+/// that the one-time copy still holds, and `exec` then fails with
+/// `ExecutableFileBusy` until that descriptor closes. Retrying only waits for
+/// the race to pass; no assertion is relaxed.
+fn copied_output(binary: &Path, configure: impl Fn(&mut Command)) -> std::process::Output {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    const MAX_ATTEMPTS: u32 = 50;
+    let mut attempt = 0;
+    loop {
+        let mut command = Command::new(binary);
+        configure(&mut command);
+        match command.output() {
+            Err(error)
+                if error.kind() == ErrorKind::ExecutableFileBusy && attempt < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result.expect("the copied agentbox binary must run"),
+        }
+    }
 }
 
 #[test]
@@ -72,17 +111,17 @@ fn best_effort_still_refuses_when_no_backend_remains() {
     // `agentbox-landlock` helper is not reachable from the copy.
     let fixture = Fixture::new();
     let empty = empty_path_dir();
-    let (_temp, binary) = agentbox_copied_alone();
+    let binary = agentbox_copied_alone();
 
-    let output = Command::new(&binary)
-        .env("HOME", &fixture.home)
-        .env("PATH", empty.path())
-        .current_dir(&fixture.project)
-        .args(["run", "--project"])
-        .arg(&fixture.project)
-        .args(["--best-effort", "--", "/bin/true"])
-        .output()
-        .expect("the copied agentbox binary must run");
+    let output = copied_output(binary, |command| {
+        command
+            .env("HOME", &fixture.home)
+            .env("PATH", empty.path())
+            .current_dir(&fixture.project)
+            .args(["run", "--project"])
+            .arg(&fixture.project)
+            .args(["--best-effort", "--", "/bin/true"]);
+    });
 
     assert_eq!(
         output.status.code(),
@@ -131,17 +170,17 @@ fn explicit_landlock_backend_fails_closed_without_the_helper() {
     // helper is unavailable and the explicit request must fail closed.
     let fixture = Fixture::new();
     let empty = empty_path_dir();
-    let (_temp, binary) = agentbox_copied_alone();
+    let binary = agentbox_copied_alone();
 
-    let output = Command::new(&binary)
-        .env("HOME", &fixture.home)
-        .env("PATH", empty.path())
-        .current_dir(&fixture.project)
-        .args(["run", "--project"])
-        .arg(&fixture.project)
-        .args(["--backend", "landlock", "--", "/bin/true"])
-        .output()
-        .expect("the copied agentbox binary must run");
+    let output = copied_output(binary, |command| {
+        command
+            .env("HOME", &fixture.home)
+            .env("PATH", empty.path())
+            .current_dir(&fixture.project)
+            .args(["run", "--project"])
+            .arg(&fixture.project)
+            .args(["--backend", "landlock", "--", "/bin/true"]);
+    });
 
     assert_eq!(
         output.status.code(),
