@@ -15,5 +15,14 @@ jobs:
           components: rustfmt, clippy
       - name: Install sandbox dependencies
         run: sudo apt-get update && sudo apt-get install -y bubblewrap fuse3
+      - name: Enable unprivileged user namespaces
+        run: |
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          echo "unprivileged_userns_clone=$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo absent)"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          unshare --user --map-root-user /bin/true \
+            && echo "unprivileged user namespaces: available" \
+            || (echo "unprivileged user namespaces: unavailable" && exit 1)
       - name: Run full check
         run: ./scripts/check.sh
