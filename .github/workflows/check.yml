@@ -24,5 +24,12 @@ jobs:
           unshare --user --map-root-user /bin/true \
             && echo "unprivileged user namespaces: available" \
             || (echo "unprivileged user namespaces: unavailable" && exit 1)
+      - name: Report sandbox versions
+        run: |
+          echo "kernel: $(uname -r)"
+          echo "image: $(cat /etc/os-release | tr '\n' ' ')"
+          bwrap --version
+          fusermount3 --version
+          dpkg-query -W bubblewrap fuse3 2>/dev/null || true
       - name: Run full check
         run: ./scripts/check.sh
