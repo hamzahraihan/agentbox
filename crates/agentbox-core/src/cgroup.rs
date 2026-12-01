@@ -69,7 +69,30 @@ impl Drop for Cgroup {
 /// it cannot account for, so a sibling or unrelated delegated subtree would
 /// only fail later in `pre_exec`.
 pub fn delegated_parent() -> Option<PathBuf> {
-    ancestors().into_iter().find(|path| is_usable(path))
+    ancestors()
+        .into_iter()
+        .find(|path| is_usable(path) && can_create(path))
+}
+
+/// Whether this user may really create a child here.
+///
+/// Emptiness and `pids` in the controller files are not enough: a CI runner's
+/// `system.slice` satisfies both while still belonging to root, so `mkdir`
+/// fails and the Run silently keeps only the observed budget. A trial creation
+/// is the only honest test, and it also covers a delegation that only grants
+/// read access.
+fn can_create(parent: &Path) -> bool {
+    let probe = parent.join(format!("agentbox-probe-{}", std::process::id()));
+    if fs::create_dir(&probe).is_err() {
+        return false;
+    }
+    let writable = fs::write(probe.join("pids.max"), "8").is_ok()
+        && fs::OpenOptions::new()
+            .write(true)
+            .open(probe.join("cgroup.procs"))
+            .is_ok();
+    let _ = fs::remove_dir(&probe);
+    writable
 }
 
 /// This process's own cgroup and its ancestors, nearest first, without the
