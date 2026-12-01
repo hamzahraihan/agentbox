@@ -58,6 +58,7 @@ struct Cli {
 enum MountKind {
     Bind,
     RoBind,
+    RoBindExec,
     Tmpfs,
 }
 
@@ -162,10 +163,11 @@ fn parse_mount_ops(cli: &Cli) -> Result<Vec<MountOp>, String> {
         let kind = match chunk[1].to_str() {
             Some("bind") => MountKind::Bind,
             Some("ro-bind") => MountKind::RoBind,
+            Some("ro-bind-exec") => MountKind::RoBindExec,
             Some("tmpfs") => MountKind::Tmpfs,
             other => {
                 return Err(format!(
-                    "unknown mount kind {other:?}; expected bind, ro-bind or tmpfs"
+                    "unknown mount kind {other:?}; expected bind, ro-bind, ro-bind-exec or tmpfs"
                 ))
             }
         };
@@ -318,21 +320,14 @@ fn apply_mount(op: &MountOp) -> Result<(), String> {
             let src = c_string(&op.src)?;
             mount(Some(&src), &dest, None, libc::MS_BIND, None)
         }
-        MountKind::RoBind => {
+        // Protected paths must never run anything, so they stay noexec. Read
+        // paths hold the agent's own tools (`/usr/bin`), so they keep execute:
+        // a preset that adds `/usr/bin` would otherwise make every command
+        // unexecutable with EACCES, including the shell itself.
+        MountKind::RoBind | MountKind::RoBindExec => {
             let src = c_string(&op.src)?;
             mount(Some(&src), &dest, None, libc::MS_BIND, None)?;
-            mount(
-                None,
-                &dest,
-                None,
-                libc::MS_BIND
-                    | libc::MS_REMOUNT
-                    | libc::MS_RDONLY
-                    | libc::MS_NOSUID
-                    | libc::MS_NODEV
-                    | libc::MS_NOEXEC,
-                None,
-            )
+            mount(None, &dest, None, remount_flags(op.kind), None)
         }
         MountKind::Tmpfs => {
             let fstype = c_string(OsStr::new("tmpfs"))?;
@@ -347,6 +342,19 @@ fn apply_mount(op: &MountOp) -> Result<(), String> {
         }
     };
     result.map_err(|err| format!("mount operation {} ({:?}): {err}", op.index, op.kind))
+}
+
+/// Flags for the read-only remount that follows a bind mount.
+///
+/// `RoBindExec` is for read paths: the agent runs tools from `/usr/bin`, so
+/// `MS_NOEXEC` there turns every command into EACCES.
+fn remount_flags(kind: MountKind) -> libc::c_ulong {
+    let mut flags =
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
+    if kind == MountKind::RoBind {
+        flags |= libc::MS_NOEXEC;
+    }
+    flags
 }
 
 /// Restrict this process to read-only `--ro` paths and read-write `--rw` paths.
@@ -379,4 +387,21 @@ fn fail(message: &str) -> i32 {
     eprintln!("agentbox-landlock: {message}");
     let _ = std::io::stderr().flush();
     SETUP_ERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_paths_are_remounted_without_execute() {
+        assert_ne!(remount_flags(MountKind::RoBind) & libc::MS_NOEXEC, 0);
+    }
+
+    #[test]
+    fn read_paths_keep_execute_while_staying_read_only() {
+        let flags = remount_flags(MountKind::RoBindExec);
+        assert_eq!(flags & libc::MS_NOEXEC, 0);
+        assert_ne!(flags & libc::MS_RDONLY, 0);
+    }
 }

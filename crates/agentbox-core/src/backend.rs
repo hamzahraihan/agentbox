@@ -534,7 +534,7 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
         push("ro-bind", src, &dest);
     }
     for path in &policy.read_paths {
-        push("ro-bind", path, path);
+        push("ro-bind-exec", path, path);
     }
     // Host credential directories are covered by an empty tmpfs before the
     // Landlock rules are applied, because Landlock cannot deny a path that a
