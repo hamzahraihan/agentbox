@@ -136,11 +136,14 @@ fn screen_text(data: &str) -> String {
 struct Session {
     child: Child,
     typescript: PathBuf,
+    errors: PathBuf,
 }
 
 impl Session {
     fn start(fixture: &Fixture, label: &str) -> Self {
         let typescript = fixture.temp.path().join(format!("{label}.typescript"));
+        let errors = fixture.temp.path().join(format!("{label}.stderr"));
+        let error_file = std::fs::File::create(&errors).expect("create script stderr file");
         let command = format!(
             "stty rows 40 cols 120; {} tui --project {} --timeout 10 -- sh -c \"test -f .env.secret && echo ALLOWED || echo DENIED\"",
             sh_quote(&binary_with_helper()),
@@ -154,15 +157,35 @@ impl Session {
             .env("TERM", "xterm-256color")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(error_file))
             .process_group(0)
             .spawn()
             .expect("spawn script with a pseudo-terminal");
-        Self { child, typescript }
+        Self {
+            child,
+            typescript,
+            errors,
+        }
     }
 
     fn raw(&self) -> String {
         std::fs::read_to_string(&self.typescript).unwrap_or_default()
+    }
+
+    /// Describe why a session may not have rendered: `script`'s own state is
+    /// otherwise discarded, so a failed pseudo-terminal would look identical
+    /// to a silent TUI.
+    fn diagnostics(&mut self) -> String {
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => format!("exited {status}"),
+            Ok(None) => "still running".to_string(),
+            Err(error) => format!("poll failed: {error}"),
+        };
+        let errors = std::fs::read_to_string(&self.errors).unwrap_or_default();
+        format!(
+            "script {status}; typescript {} bytes; script stderr: {errors:?}",
+            self.raw().len()
+        )
     }
 
     fn screen(&self) -> String {
@@ -225,7 +248,8 @@ fn tui_approval_requires_confirmation_and_restarts_once() {
     let mut session = Session::start(&fixture, "approve");
     assert!(
         wait_for_file(&session.typescript, "Allow once?"),
-        "the TUI never showed the approval modal; screen:\n{}",
+        "the TUI never showed the approval modal ({}); screen:\n{}",
+        session.diagnostics(),
         session.screen()
     );
     let modal = session.screen();
@@ -267,7 +291,8 @@ fn tui_decline_does_not_restart_the_run() {
     let mut session = Session::start(&fixture, "decline");
     assert!(
         wait_for_file(&session.typescript, "Allow once?"),
-        "the TUI never showed the approval modal; screen:\n{}",
+        "the TUI never showed the approval modal ({}); screen:\n{}",
+        session.diagnostics(),
         session.screen()
     );
     session.press(b'n');
