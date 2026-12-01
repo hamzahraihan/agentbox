@@ -66,6 +66,9 @@ pub struct PreparedRun {
     pub command: Vec<String>,
     /// Snapshot captured by the runner before the child starts.
     pub snapshot: SnapshotRequest,
+    /// Messages the headless frontend prints to stderr, collected instead so a
+    /// full-screen frontend can render them without scribbling over its panes.
+    pub notices: Vec<String>,
     view: Option<(fuser::BackgroundSession, PathBuf)>,
 }
 
@@ -267,6 +270,7 @@ pub fn prepare(
         overlay_run_dir,
         ..
     } = resolved;
+    let mut notices: Vec<String> = Vec::new();
     report_stage(&mut progress, PrepareStage::Home);
     policy
         .activate_sandbox_home()
@@ -274,12 +278,16 @@ pub fn prepare(
     report_stage(&mut progress, PrepareStage::Head);
     snapshot.head = git_head(&policy.project);
     for reason in &plan.unenforced {
-        eprintln!("agentbox: not enforced: {reason}");
+        announce(&mut notices, &progress, format!("not enforced: {reason}"));
     }
     if !plan.layers.contains(&BackendKind::Bubblewrap) {
-        eprintln!("agentbox: not enforced: private /tmp and network namespaces");
+        announce(
+            &mut notices,
+            &progress,
+            "not enforced: private /tmp and network namespaces".to_string(),
+        );
     }
-    let _ = std::io::stderr().flush();
+    std::io::stderr().flush().ok();
 
     if let Some(run_dir) = overlay_run_dir {
         report_stage(&mut progress, PrepareStage::Overlay);
@@ -292,7 +300,11 @@ pub fn prepare(
             snapshot.backend.clone(),
         )
         .map_err(|err| err.to_string())?;
-        eprintln!("agentbox: overlay: running against a copy {id}; .env* files are excluded");
+        announce(
+            &mut notices,
+            &progress,
+            format!("overlay: running against a copy {id}; .env* files are excluded"),
+        );
     }
 
     let mut view = None;
@@ -333,6 +345,7 @@ pub fn prepare(
         plan,
         command,
         snapshot,
+        notices,
         view,
     })
 }
@@ -344,6 +357,19 @@ pub fn exit_code(outcome: &RunOutcome) -> i32 {
         124
     } else {
         outcome.code.unwrap_or(1)
+    }
+}
+
+/// Print a message, or collect it for a caller that owns the screen.
+fn announce(
+    notices: &mut Vec<String>,
+    progress: &Option<&mut dyn FnMut(PrepareStage)>,
+    message: String,
+) {
+    if progress.is_some() {
+        notices.push(message);
+    } else {
+        eprintln!("agentbox: {message}");
     }
 }
 

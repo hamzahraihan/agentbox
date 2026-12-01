@@ -255,7 +255,7 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     let start = std::time::Instant::now();
     let mut stage = "resolving the policy";
     let mut notices: Vec<String> = Vec::new();
-    let prepared = loop {
+    let mut prepared = loop {
         if let Err(err) =
             terminal.draw(|frame| draw_preparing(frame, stage, &notices, start.elapsed()))
         {
@@ -285,6 +285,7 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
 
     let mut app = App::default();
     app.runs.extend(notices);
+    app.runs.extend(std::mem::take(&mut prepared.notices));
     for record in violations::read_tail(Some(20)).unwrap_or_default() {
         let kind = record
             .get("kind")
@@ -339,7 +340,6 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                         continue;
                                     }
                                 };
-                            setup::report_notices(&resolved.notices);
                             app.runs.extend(resolved.notices.iter().cloned());
                             match setup::prepare(
                                 resolved,
@@ -347,7 +347,8 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                 Some(next_tx.clone()),
                                 None,
                             ) {
-                                Ok(next) => {
+                                Ok(mut next) => {
+                                    app.runs.extend(std::mem::take(&mut next.notices));
                                     app.runs.push(
                                         "restarted: allow_dotenv=true for one Run".to_string(),
                                     );
