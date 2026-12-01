@@ -1,0 +1,25 @@
+#!/bin/sh
+# Scan exactly what would be pushed before the remote ref is updated.
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+zero=0000000000000000000000000000000000000000
+failed=0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "$local_ref" ] || continue
+    [ "$local_sha" != "$zero" ] || continue
+
+    base=$remote_sha
+    if [ "$base" = "$zero" ]; then
+        base=$empty_tree
+    fi
+
+    if ! ./scripts/check-secrets.sh "$base" "$local_sha"; then
+        failed=1
+    fi
+done
+
+exit "$failed"
