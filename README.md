@@ -811,4 +811,68 @@ treat them as a repeatable baseline for spotting regressions, not as pass/fail
 thresholds. The raw measurement record is kept outside the repository at
 `/var/tmp/agentbox-issue15-bench.txt` for this release run.
 
+## For the internals
+
+`crates/agentbox-core/` holds everything that is not a UI:
+
+| File | Holds |
+|---|---|
+| `policy.rs` | the Policy, protected paths, hard-link refusal, the WSL guard |
+| `backend.rs` | layer planning, and the bubblewrap and Landlock argv builders |
+| `runner.rs` | spawning, the event pump, the budget poll, teardown |
+| `cgroup.rs` | the per-Run `pids.max` cgroup |
+| `limits.rs` | the rlimits applied in `pre_exec` |
+| `snapshot.rs` | full-tree capture, retention and restore |
+| `overlay.rs`, `presets.rs`, `config.rs`, `events.rs`, `registry_proxy.rs` | overlays, presets and stacks, Policy parsing, the event enum, the install-mode proxy |
+
+`crates/agentbox-cli/` holds the frontends and host-side machinery: `main.rs`
+(clap and dispatch), `setup.rs` (resolve and prepare), `tui.rs`, `fuse_view.rs`,
+`overlay`/`apply`/`diff`, `daemon`/`supervisor`/`journal`, and `data_dir.rs`.
+
+The decisions behind the code are recorded in `docs/adr/`:
+
+- Isolation: [0001](docs/adr/0001-process-level-isolation.md),
+  [0002](docs/adr/0002-layered-backends-fail-closed.md),
+  [0007](docs/adr/0007-rlimits-for-v1-limits.md)
+- Policy: [0003](docs/adr/0003-policy-outside-project.md),
+  [0011](docs/adr/0011-policy-layer-precedence.md)
+- Snapshots and overlays: [0004](docs/adr/0004-automatic-full-tree-snapshots.md),
+  [0012](docs/adr/0012-snapshots-outside-project.md),
+  [0015](docs/adr/0015-snapshot-storage-and-undo-surface.md),
+  [0016](docs/adr/0016-overlay-apply-and-diff.md),
+  [0014](docs/adr/0014-undo-restores-files-not-git-history.md)
+- Network and credentials: [0013](docs/adr/0013-network-opt-in-all-or-nothing.md),
+  [0017](docs/adr/0017-install-mode-registry-proxy.md),
+  [0018](docs/adr/0018-credential-proxy.md)
+- Events, logging and learning: [0009](docs/adr/0009-violation-log-scope.md),
+  [0010](docs/adr/0010-json-events-additive-v1.md),
+  [0019](docs/adr/0019-learning-mode-observability.md)
+- Daemon, allow-once and presets: [0005](docs/adr/0005-daemon-lifetime-exception.md),
+  [0008](docs/adr/0008-allow-once-restarts-explicitly.md),
+  [0006](docs/adr/0006-presets-read-and-host-only.md)
+
+Other entry points:
+
+- `AGENTS.md` — the threat model, the security invariants and the rules for
+  changing the code. Start at §3.
+- `GLOSSARY.md` — one paragraph per term: Run, Policy, Backend, Snapshot, and so
+  on.
+- `CODING_STANDARDS.md` — the testing and style rules enforced in review.
+- `ROADMAP.md` — what is done and what is next.
+
+There is no public library API. `agentbox-core` is internal; the CLI, the JSON
+event schema and the on-disk layouts shown in
+[How it works](#where-agentbox-keeps-its-data) are the supported surface.
+
+## Release notes
+
+What shipped in each version is on the
+[releases page](https://github.com/hamzahraihan/agentbox/releases). Earlier
+versions added the Policy file, protected paths, the WSL `/mnt` guard, snapshots
+and undo, the credential proxy, agent presets and stack templates, daemon Runs
+with `attach` and `stop`, Learning mode and the hostile test suite; v0.2.0 added
+the TUI preparation screen and the hard cgroup process cap.
+
+Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
+
 [bwrap]: https://github.com/containers/bubblewrap
