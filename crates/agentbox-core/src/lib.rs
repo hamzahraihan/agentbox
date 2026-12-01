@@ -10,6 +10,7 @@
 //! `tokio::sync::mpsc` channel; nothing here prints to the terminal.
 
 pub mod backend;
+pub mod cgroup;
 pub mod config;
 pub mod error;
 pub mod events;

@@ -41,7 +41,8 @@ Two frontends share one core:
   `.config/gh`) through the read-only root mount
   (`crates/agentbox-cli/tests/escape_secret.rs`).
 - Runaway processes: fork bombs, infinite loops, memory or disk exhaustion
-  (`crates/agentbox-cli/tests/limits.rs`).
+  (`crates/agentbox-cli/tests/limits.rs`; a hard `pids.max` cap where the host
+  delegates a cgroup v2 subtree, `crates/agentbox-cli/tests/hard_process_cap.rs`).
 - Persistence through files that execute later, outside the sandbox
   (git hooks, editor task files, CI workflows, shell rc files).
 

@@ -121,7 +121,8 @@ These are the parts that translate to a lightweight design.
 ## P3: Stretch goals
 
 - seccomp filter to block dangerous syscalls.
-- cgroups v2 for hard memory and CPU caps.
+- cgroups v2 hard caps for memory and CPU (the process cap via `pids.max` is
+  done; memory stays on RLIMIT_AS and CPU on RLIMIT_CPU).
 - MCP tool server so agents call `run_command` and file tools that always go
   through the sandbox.
 - Windows-native backend (Job Objects + AppContainer) behind the same

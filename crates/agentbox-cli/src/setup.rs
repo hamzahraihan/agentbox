@@ -147,7 +147,16 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
     let (settings, notices) =
         resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;
     let mut policy = Policy::new(&project, &settings).map_err(|err| err.to_string())?;
-    let enforced = probe(settings.backend, settings.best_effort)?;
+    let mut enforced = probe(settings.backend, settings.best_effort)?;
+    // The runner places each Run in a cgroup with `pids.max` when the host
+    // delegates a subtree. Otherwise only the observed budget applies, which a
+    // fork bomb can outrun, so say so like any other missing layer.
+    if settings.process_limit.is_some() && agentbox_core::cgroup::delegated_parent().is_none() {
+        enforced.unenforced.push(
+            "hard process limit: no delegated cgroup v2 subtree; the runner observes the process count instead"
+                .to_string(),
+        );
+    }
     if matches!(settings.network, NetworkMode::Install | NetworkMode::Proxy)
         && !enforced.layers.contains(&BackendKind::Bubblewrap)
     {

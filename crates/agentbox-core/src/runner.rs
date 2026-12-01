@@ -19,6 +19,7 @@ use tokio::sync::{mpsc::UnboundedSender, Notify};
 use tokio::task::JoinHandle;
 
 use crate::backend::{bubblewrap_argv, landlock_argv, BackendKind, RunPlan};
+use crate::cgroup::{self, Cgroup};
 use crate::error::CoreError;
 use crate::events::Event;
 use crate::landlock;
@@ -118,7 +119,7 @@ pub async fn run(
         None
     };
 
-    let mut child = spawn_layered(policy, command, plan)?;
+    let (mut child, _cgroup) = spawn_layered(policy, command, plan)?;
     let child_pid = child.id();
 
     emit(
@@ -278,7 +279,16 @@ fn resolve_in_parent_path(program: &str) -> Result<PathBuf, CoreError> {
 }
 
 /// Spawn the outermost layer of *plan* and wire its stdout/stderr to pipes.
-fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<Child, CoreError> {
+///
+/// Returns the child and, when this host delegates a cgroup v2 subtree, the
+/// per-Run cgroup the child was placed in. The caller must keep the cgroup
+/// alive until the child is reaped; dropping it kills leftovers and removes
+/// the directory.
+fn spawn_layered(
+    policy: &Policy,
+    command: &[String],
+    plan: &RunPlan,
+) -> Result<(Child, Option<Cgroup>), CoreError> {
     if plan.layers.is_empty() {
         return Err(CoreError::BackendUnavailable(
             "no isolation layer available".to_string(),
@@ -286,6 +296,16 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
     }
 
     let rlimits = Rlimits::from_policy(policy);
+    // A hard process cap needs a delegated cgroup v2 subtree. Without one the
+    // observed budget in `spawn_budget` remains the only guard, and the CLI
+    // reports the cap as unenforced.
+    let cgroup = match policy.process_limit {
+        Some(max) => cgroup::create(max)
+            .map_err(|err| tracing::debug!(error = %err, "cgroup process cap unavailable"))
+            .ok(),
+        None => None,
+    };
+    let procs = cgroup.as_ref().map(Cgroup::procs_fd);
     let has_bwrap = plan.layers.contains(&BackendKind::Bubblewrap);
     let has_landlock = plan.layers.contains(&BackendKind::Landlock);
 
@@ -353,9 +373,16 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
     cmd.stderr(std::process::Stdio::piped());
 
     // SAFETY: pre_exec runs in the forked child before exec. limits::apply
-    // uses only async-signal-safe setrlimit calls and performs no allocation.
+    // uses only async-signal-safe setrlimit calls, and cgroup::join only
+    // write(2); neither allocates, locks or reads the environment.
     unsafe {
-        cmd.pre_exec(move || limits::apply(rlimits));
+        cmd.pre_exec(move || {
+            limits::apply(rlimits)?;
+            match procs {
+                Some(fd) => cgroup::join(fd),
+                None => Ok(()),
+            }
+        });
     }
 
     let child = cmd.spawn().map_err(CoreError::SpawnFailed)?;
@@ -380,7 +407,7 @@ fn spawn_layered(policy: &Policy, command: &[String], plan: &RunPlan) -> Result<
         }
     }
 
-    Ok(child)
+    Ok((child, cgroup))
 }
 
 /// Report a normal exit, detecting rlimit signals raised by the kernel.

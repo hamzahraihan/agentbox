@@ -57,7 +57,7 @@ agentbox tui --project <dir> [flags] -- <command...>
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
 | `--memory-limit <bytes>` | 2 GiB | Virtual-memory cap (RLIMIT_AS) |
 | `--cpu-limit <seconds>` | 60 | CPU seconds, separate from wall time (RLIMIT_CPU) |
-| `--process-limit <count>` | 64 | Concurrent sandbox processes, observed by the runner |
+| `--process-limit <count>` | 64 | Concurrent sandbox processes: a hard cgroup `pids.max` when the host delegates one, otherwise observed by the runner |
 | `--file-size-limit <bytes>` | 100 MiB | Per-file cap (RLIMIT_FSIZE) |
 | `--output-size-limit <bytes>` | 10 MiB | Total stdout and stderr cap |
 | `--max-files-changed <count>` | 100 | Soft budget for files changed during the run |
@@ -65,9 +65,14 @@ agentbox tui --project <dir> [flags] -- <command...>
 | `--json` | off | Emit one versioned event per stdout line instead of raw child output |
 
 Any limit or budget can be set to `0` to request "unlimited"; every such
-weakening is reported on stderr. Process limits are observed by the runner
-rather than enforced with RLIMIT_NPROC, which is per user account and would cap
-unrelated runs; a hard per-run process cap needs cgroups v2 and is deferred.
+weakening is reported on stderr. The process limit is enforced as a hard
+`pids.max` on a per-Run cgroup v2 when this process sits under a delegated
+subtree, which a systemd user session or a delegated container provides: the
+kernel refuses the fork instead of the runner noticing it later. Hosts without
+one (a plain WSL shell outside the user manager, most CI runners) fall back to
+the observed count and print `agentbox: not enforced: hard process limit: ...`.
+RLIMIT_NPROC is deliberately not used, because it is per user account and would
+cap unrelated runs.
 
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
 stderr. The child's exit code is passed through; `123` means a limit or budget
@@ -454,7 +459,9 @@ The tests drive the built binary against throwaway directories with a fake
   same loopback route.
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
-- Limits and budgets: `tests/limits.rs`.
+- Limits and budgets: `tests/limits.rs`, and `tests/hard_process_cap.rs` for
+  the cgroup `pids.max` cap (it skips, with a printed reason, on hosts that
+  delegate no cgroup v2 subtree).
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
 - TUI and one-Run opt-in: `tests/allow_once.rs`, `tests/tui_prepare.rs` and
   `tests/allow_once_pty.rs` (the committed PTY test).
