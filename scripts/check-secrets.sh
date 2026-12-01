@@ -22,7 +22,10 @@ patterns='ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-[A-Za-z0-9]{20,}|sk-proj-|AKIA
 # Files that are credential stores by convention.
 names_pattern='(^|/)\.env(\.|$)|(\.pem$|\.key$)|(^|/)id_rsa($|\.)|(^|/)\.npmrc$|(^|/)\.pypirc$|(^|/)credentials($|\.)'
 
-diff=$(git diff "$base" "$head" --)
+# Exclude this checker from its own scan: the `patterns=` line below contains
+# the literal token prefixes it searches for, so a full-history range (for
+# example the first tag push) would report it as a credential.
+diff=$(git diff "$base" "$head" -- ':(exclude,top)scripts/check-secrets.sh')
 added=$(git diff --name-only --diff-filter=A "$base" "$head" --)
 
 hits=$(printf '%s\n' "$diff" | grep -E "^\\+[^+].*($patterns)" || true)
