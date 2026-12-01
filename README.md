@@ -151,42 +151,45 @@ The child sees a normal Linux filesystem, but almost all of it is read-only or
 absent. Exactly one directory is writable: the project folder, mounted at the same
 path it has on the host.
 
-```
-inside the sandbox
-  /                        read-only copy of the host root
-  <project>                the only writable directory
-    .env*                  does not exist: open, stat and listing all fail
-    .git/hooks             read-only, although the rest of the project is writable
-    .git/config            read-only
-    .vscode/  .envrc       read-only
-    .github/workflows/     read-only
-  /tmp                     private tmpfs, thrown away with the Run
-  $HOME                    private directory, thrown away with the Run
-  /home/<you>/.ssh         empty: host secrets are masked
-  /home/<you>/.aws         empty
-  /home/<you>/.gnupg       empty
-  /home/<you>/.config/gh   empty
-  /mnt/*                   empty under WSL, unless --allow-mnt
-  network                  no route out, unless --net on|install|proxy
+```mermaid
+flowchart LR
+    subgraph host["Your machine"]
+        direction TB
+        H1["/ — system files, toolchains, libraries"]
+        H2["&lt;project&gt; — your work"]
+        H3["~/.ssh · ~/.aws<br/>~/.gnupg · ~/.config/gh"]
+        H4["/mnt/c — Windows drives (WSL)"]
+        H5["the network"]
+    end
+
+    subgraph sandbox["Inside the sandbox"]
+        direction TB
+        S1["/ — read-only copy"]
+        S2["&lt;project&gt; — the only writable directory<br/>.env* invisible: open, stat, listing fail<br/>.git/hooks · .git/config · .vscode/<br/>.envrc · .github/workflows/ — read-only"]
+        S3["empty — host secrets masked"]
+        S4["empty — hidden by default"]
+        S5["no route out"]
+    end
+
+    H1 -->|"read-only bind"| S1
+    H2 -->|"read-write bind"| S2
+    H3 -.->|"masked"| S3
+    H4 -.->|"--allow-mnt shows them"| S4
+    H5 -.->|"--net off"| S5
 ```
 
-Everything the child writes outside `<project>` disappears when the Run ends.
+Everything the child writes outside `<project>` — `/tmp`, `$HOME`, the masked
+secret directories — is a private tmpfs or an empty mount, and disappears when
+the Run ends.
 
 ### The process stack
 
-```
-agentbox (host)
-   │
-   │  before spawning: setrlimit(memory, CPU, file size), join cgroup pids.max
-   ▼
-bubblewrap                 PID 1 in new PID, IPC, UTS and network namespaces
-   │                       --ro-bind / /   --bind <project>   --tmpfs /tmp
-   │                       --die-with-parent
-   ▼
-agentbox-landlock          applies the Landlock ruleset to itself
-   │
-   ▼
-your command               scrubbed environment, rlimits inherited
+```mermaid
+flowchart TD
+    note["before the spawn<br/>setrlimit(memory, CPU, file size)<br/>join the cgroup at pids.max"] -.-> A
+    A["agentbox (host)<br/>resolves the Policy, takes the snapshot"] --> B["bubblewrap<br/>PID 1 in new PID, IPC, UTS and network namespaces<br/>--ro-bind / / · --bind &lt;project&gt; · --tmpfs /tmp<br/>--die-with-parent"]
+    B --> C["agentbox-landlock<br/>applies the Landlock ruleset to itself,<br/>then drops all capabilities"]
+    C --> D["your command<br/>scrubbed environment · inherited rlimits"]
 ```
 
 Each layer covers a gap the others cannot, which is why the default backend is
@@ -200,24 +203,17 @@ Each layer covers a gap the others cannot, which is why the default backend is
 
 ### The life of a Run
 
-```
-agentbox run --project ~/app -- claude
-   │
-   ├─ resolve    flags + config + preset + stack + defaults ─► Policy
-   │             plan the layers; refuse anything that cannot be enforced
-   │
-   ├─ prepare    creating the sandbox home
-   │             recording the project HEAD
-   │             copying the project into an overlay       (--overlay only)
-   │             mounting the filtered project view        (hides .env*)
-   │
-   ├─ snapshot   full-tree copy under ~/.local/share/agentbox/snapshots
-   │
-   ├─ spawn      bubblewrap ─► agentbox-landlock ─► your command
-   │
-   ├─ watch      stdout and stderr events · budget poll every 200 ms · timeout
-   │
-   └─ exit       child's code · 123 limit hit · 124 timeout · 125 setup error
+```mermaid
+flowchart LR
+    resolve["resolve<br/>flags · config · preset · stack → Policy<br/>refuses anything that cannot be enforced"] --> home
+    subgraph prepare["prepare · abandoned after 300 s"]
+        direction TB
+        home["sandbox home"] --> head["project HEAD"] --> overlay["overlay copy<br/>--overlay only"] --> view["filtered view<br/>hides .env*"]
+    end
+    view --> snap["snapshot<br/>full-tree copy"]
+    snap --> spawn["spawn<br/>bwrap → landlock → command"]
+    spawn --> watch["watch<br/>events · 200 ms budget poll · timeout"]
+    watch --> exit["exit<br/>child's code · 123 · 124 · 125"]
 ```
 
 Preparation is bounded: if a stage does not finish within 300 seconds the Run is
@@ -256,16 +252,14 @@ per project.
 
 ### Overlay, diff and apply
 
-```
-<project> ──capture──► overlays/<key>/<run-id>/base/    pristine baseline
-                            │
-                            └──copy──► .../work/        the child writes here
-                                           │
-                       agentbox diff   ◄────┤  M/A/D per file, [protected],
-                                           │  [suspicious: reason]
-                       agentbox apply  ◄────┘  merge into <project>
-                                              conflict   ─► exit 2, write nothing
-                                              protected  ─► exit 125, refuse
+```mermaid
+flowchart LR
+    project["&lt;project&gt;"] -->|capture| base["base/<br/>pristine baseline"]
+    base -->|copy| work["work/<br/>the child writes only here"]
+    work --> diff["agentbox diff<br/>M · A · D per file<br/>[protected] · [suspicious: reason]"]
+    work --> apply["agentbox apply"]
+    apply -->|"clean merge"| project
+    apply -.->|"a conflict, or a protected or suspicious change"| refuse["exit 2 for a conflict<br/>exit 125 for a protected change<br/>writes nothing"]
 ```
 
 ## Usage
