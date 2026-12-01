@@ -35,16 +35,109 @@ stated in this file is exercised by a hostile test in
 - [For the internals](#for-the-internals)
 - [Release notes](#release-notes)
 
-## Requirements
-
-Linux with bubblewrap installed (`bwrap --version`), `/dev/fuse` and
-`fusermount3`, a kernel that permits user namespaces, and stable Rust to build
-from source. WSL2 with Ubuntu 24.04 is the development target. Windows-native
-runs are out of scope.
+## Quick start
 
 ```sh
-cargo build --release -p agentbox-cli
+# 1. build and install (prerequisites are in Installation, below)
+cargo install --path crates/agentbox-cli
+
+# 2. check that this machine can sandbox anything
+agentbox doctor
+
+# 3. sandbox one command inside a project
+cd ~/projects/my-app
+agentbox run -- git status
 ```
+
+If `doctor` prints `bubblewrap: ok` and a Landlock ABI of 1 or more, you are
+ready. Keep the project on the Linux filesystem: under WSL2 `~/projects/...`
+works, `/mnt/c/...` does not (see below).
+
+## Installation
+
+agentbox is distributed as source only; there are no prebuilt binaries. It needs
+one kernel feature, two tools and one device.
+
+### Prerequisites
+
+| Requirement | Why it is needed | Check it with |
+|---|---|---|
+| Linux 5.13 or newer | Landlock filesystem rules | `uname -r` |
+| [`bubblewrap`][bwrap] | mount, PID, IPC, UTS and network namespaces | `bwrap --version` |
+| `/dev/fuse` and `fusermount3` | the filtered view that hides `.env*` files | `ls -l /dev/fuse`, `fusermount3 --version` |
+| Unprivileged user namespaces | creating those namespaces without root | `unshare --user --map-root-user true` |
+| Rust, stable toolchain | building from source | `cargo --version` |
+
+WSL2 on Ubuntu 24.04 is the development target. Windows-native runs are out of
+scope, so install everything inside the Linux distribution.
+
+```sh
+# Debian, Ubuntu, WSL2
+sudo apt-get update && sudo apt-get install -y bubblewrap fuse3
+
+# Fedora
+sudo dnf install -y bubblewrap fuse3
+
+# Arch
+sudo pacman -S --needed bubblewrap fuse3
+```
+
+Under WSL2, keep the project somewhere like `~/projects/my-app`. A project under
+`/mnt/c/...` is slow, and `/mnt/*` is hidden from the sandbox by default, so the
+child would not be able to see the folder it was started in.
+
+### Build and install
+
+```sh
+git clone https://github.com/hamzahraihan/agentbox
+cd agentbox
+cargo install --path crates/agentbox-cli     # installs into ~/.cargo/bin
+# or
+cargo build --release -p agentbox-cli        # leaves them in target/release
+```
+
+Either way you get **two** binaries:
+
+```
+agentbox            the command you run
+agentbox-landlock   helper that applies the Landlock ruleset
+```
+
+`agentbox` looks for `agentbox-landlock` in its own directory. Both install
+methods keep them side by side. If you copy only `agentbox` somewhere else, the
+Landlock layer is lost: `doctor` then reports `landlock: ABI 0 (unavailable)` and
+runs drop to bubblewrap only.
+
+### Check the host
+
+```sh
+$ agentbox doctor
+kernel: 6.18.58.1-microsoft-standard-WSL2
+bubblewrap: ok (bubblewrap 0.9.0)
+landlock: ABI 1 enforced (kernel ABI 7)
+wsl: detected
+```
+
+| Line | Meaning |
+|---|---|
+| `kernel:` | The running kernel. Landlock needs 5.13 or newer. |
+| `bubblewrap:` | `ok (version)` when namespaces can be created, `missing` when `bwrap` is not on `PATH`. |
+| `landlock:` | `ABI n enforced` when the kernel exposes Landlock and the helper binary was found next to `agentbox`; `ABI 0 (unavailable)` otherwise. |
+| `wsl:` | `detected` switches on the `/mnt` guard. |
+
+`doctor` exits 0 when bubblewrap is usable and 125 otherwise, so it works as a
+gate in CI or in a container entrypoint.
+
+### Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `bubblewrap (bwrap binary not found, ...)` and exit 125 | `bwrap` is not installed | install `bubblewrap` |
+| A Run refuses to start, mentioning the filtered project view | no `/dev/fuse` or no `fusermount3` | install `fuse3`, check `ls -l /dev/fuse` |
+| Namespace creation fails immediately | unprivileged user namespaces are restricted | Debian: `sudo sysctl -w kernel.unprivileged_userns_clone=1`; Ubuntu 24.04: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` |
+| `agentbox: not enforced: hard process limit: ...` | no delegated cgroup v2 subtree here | run inside a systemd user session; otherwise the process count is observed instead of capped |
+| `bwrap: ... remount ...: Invalid argument` on Ubuntu 26.04 | bubblewrap 0.11 cannot re-flag the FUSE bind ([issue #17](https://github.com/hamzahraihan/agentbox/issues/17)) | run on 24.04 until it is fixed |
+| `landlock: ABI 0 (unavailable)` although the kernel supports it | `agentbox-landlock` is not next to `agentbox` | reinstall both binaries together |
 
 ## Usage
 
