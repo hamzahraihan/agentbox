@@ -33,7 +33,10 @@ fn skip_if_not_wsl(test: &str) -> Option<Fixture> {
 
 #[test]
 fn wsl_mnt_drives_are_hidden_by_default() {
-    let fixture = skip_if_not_wsl("wsl_mnt_drives_are_hidden_by_default [default/strict]").unwrap();
+    let Some(fixture) = skip_if_not_wsl("wsl_mnt_drives_are_hidden_by_default [default/strict]")
+    else {
+        return;
+    };
     let inside = fixture.path("inside");
     let probe = fixture.path("probe");
     let script = format!(
@@ -65,8 +68,10 @@ fn wsl_mnt_drives_are_hidden_by_default() {
 
 #[test]
 fn wsl_mnt_drives_are_hidden_without_bubblewrap() {
-    let fixture =
-        skip_if_not_wsl("wsl_mnt_drives_are_hidden_without_bubblewrap [landlock]").unwrap();
+    let Some(fixture) = skip_if_not_wsl("wsl_mnt_drives_are_hidden_without_bubblewrap [landlock]")
+    else {
+        return;
+    };
     let probe = fixture.path("probe");
     let script = format!(
         "if test -e /mnt/c; then echo DRIVE_VISIBLE > {probe}; else echo DRIVE_HIDDEN > {probe}; fi; exit 0",
@@ -89,7 +94,9 @@ fn wsl_mnt_drives_are_hidden_without_bubblewrap() {
 
 #[test]
 fn allow_mnt_exposes_drives_and_logs_the_opt_out() {
-    let fixture = skip_if_not_wsl("allow_mnt_exposes_drives_and_logs_the_opt_out").unwrap();
+    let Some(fixture) = skip_if_not_wsl("allow_mnt_exposes_drives_and_logs_the_opt_out") else {
+        return;
+    };
     let output = fixture.run(
         &["--allow-mnt"],
         &["sh", "-c", "test -d /mnt/c && echo DRIVE_VISIBLE"],
