@@ -38,8 +38,9 @@ stated in this file is exercised by a hostile test in
 ## Quick start
 
 ```sh
-# 1. build and install (prerequisites are in Installation, below)
-cargo install --path crates/agentbox-cli
+# 1. install from source (prerequisites are in Installation, below)
+git clone https://github.com/hamzahraihan/agentbox
+cd agentbox && cargo install --path crates/agentbox-cli
 
 # 2. check that this machine can sandbox anything
 agentbox doctor
@@ -56,7 +57,7 @@ works, `/mnt/c/...` does not (see below).
 ## Installation
 
 agentbox is distributed as source only; there are no prebuilt binaries. It needs
-one kernel feature, two tools and one device.
+a recent kernel, `bubblewrap`, a FUSE mount helper and a Rust toolchain.
 
 ### Prerequisites
 
@@ -104,9 +105,9 @@ agentbox-landlock   helper that applies the Landlock ruleset
 ```
 
 `agentbox` looks for `agentbox-landlock` in its own directory. Both install
-methods keep them side by side. If you copy only `agentbox` somewhere else, the
-Landlock layer is lost: `doctor` then reports `landlock: ABI 0 (unavailable)` and
-runs drop to bubblewrap only.
+methods keep them side by side. If you copy only `agentbox` somewhere else the
+Landlock layer becomes unavailable: a `strict` Run refuses to start with exit 125
+naming the missing protection, and `--best-effort` drops to bubblewrap only.
 
 ### Check the host
 
@@ -121,8 +122,8 @@ wsl: detected
 | Line | Meaning |
 |---|---|
 | `kernel:` | The running kernel. Landlock needs 5.13 or newer. |
-| `bubblewrap:` | `ok (version)` when namespaces can be created, `missing` when `bwrap` is not on `PATH`. |
-| `landlock:` | `ABI n enforced` when the kernel exposes Landlock and the helper binary was found next to `agentbox`; `ABI 0 (unavailable)` otherwise. |
+| `bubblewrap:` | `ok (version)` when `bwrap --version` succeeds, `missing` when `bwrap` is not on `PATH`. It does not prove that namespaces can be created. |
+| `landlock:` | `ABI n enforced (kernel ABI m)`: the kernel offers ABI `m` and agentbox enforces `n`. `ABI 0 (unavailable)` means the kernel has no Landlock. This line does not check the helper binary. |
 | `wsl:` | `detected` switches on the `/mnt` guard. |
 
 `doctor` exits 0 when bubblewrap is usable and 125 otherwise, so it works as a
@@ -137,7 +138,7 @@ gate in CI or in a container entrypoint.
 | Namespace creation fails immediately | unprivileged user namespaces are restricted | Debian: `sudo sysctl -w kernel.unprivileged_userns_clone=1`; Ubuntu 24.04: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` |
 | `agentbox: not enforced: hard process limit: ...` | no delegated cgroup v2 subtree here | run inside a systemd user session; otherwise the process count is observed instead of capped |
 | `bwrap: ... remount ...: Invalid argument` on Ubuntu 26.04 | bubblewrap 0.11 cannot re-flag the FUSE bind ([issue #17](https://github.com/hamzahraihan/agentbox/issues/17)) | run on 24.04 until it is fixed |
-| `landlock: ABI 0 (unavailable)` although the kernel supports it | `agentbox-landlock` is not next to `agentbox` | reinstall both binaries together |
+| `landlock (agentbox-landlock helper binary not found, ...)` and exit 125 | `agentbox-landlock` is not next to `agentbox` | reinstall both binaries together |
 
 ## How it works
 
@@ -152,19 +153,21 @@ path it has on the host.
 
 ```
 inside the sandbox
-  /                     read-only copy of the host root
-  <project>             the only writable directory
-    .env*               does not exist: open, stat and listing all fail
-    .git/hooks          read-only, although the rest of the project is writable
-    .git/config         read-only
-    .vscode/  .envrc    read-only
-    .github/workflows/  read-only
-  /tmp                  private tmpfs, thrown away with the Run
-  $HOME                 private directory, thrown away with the Run
-  ~/.ssh  ~/.aws        empty
-  ~/.gnupg  ~/.config/gh  empty
-  /mnt/*                empty under WSL, unless --allow-mnt
-  network               no route out, unless --net on|install|proxy
+  /                        read-only copy of the host root
+  <project>                the only writable directory
+    .env*                  does not exist: open, stat and listing all fail
+    .git/hooks             read-only, although the rest of the project is writable
+    .git/config            read-only
+    .vscode/  .envrc       read-only
+    .github/workflows/     read-only
+  /tmp                     private tmpfs, thrown away with the Run
+  $HOME                    private directory, thrown away with the Run
+  /home/<you>/.ssh         empty: host secrets are masked
+  /home/<you>/.aws         empty
+  /home/<you>/.gnupg       empty
+  /home/<you>/.config/gh   empty
+  /mnt/*                   empty under WSL, unless --allow-mnt
+  network                  no route out, unless --net on|install|proxy
 ```
 
 Everything the child writes outside `<project>` disappears when the Run ends.
@@ -191,7 +194,7 @@ Each layer covers a gap the others cannot, which is why the default backend is
 
 | Layer | Enforces | Cannot enforce |
 |---|---|---|
-| bubblewrap | namespaces, the mount map, network isolation, `--die-with-parent` | filesystem rules for paths opened before it starts |
+| bubblewrap | namespaces, the mount map, network isolation, `--die-with-parent` | per-path rights inside a mount, which mounts can only express as a whole directory |
 | Landlock | per-path read and write rules, then no capabilities | network, namespaces |
 | runner | rlimits, the output cap, budgets, the process cgroup, the timeout, snapshots | anything the kernel does not expose |
 
@@ -581,10 +584,9 @@ overlay for the project; `--overlay latest` does the same, and
 since the overlay was taken, `apply` prints `conflict: <rel>` for each
 conflicting path, prints the diff, writes nothing, and exits 2. To resolve a
 conflict, edit the live file so its content and executable mode match the work
-version, then run
-plain `apply` again. It then succeeds and merges the remaining overlay-only
-files. `apply` never merges protected or suspicious changes from the work copy:
-it refuses with exit 125 and names the path.
+version, then run plain `apply` again. It then succeeds and merges the remaining
+overlay-only files. `apply` never merges protected or suspicious changes from the
+work copy: it refuses with exit 125 and names the path.
 
 ## Daemon Runs, attach and stop
 
