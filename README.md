@@ -90,6 +90,12 @@ Landlock ABI, and whether WSL was detected.
 live Runs, Violations and Limit hits. It accepts the same flags as `run`,
 including `--agent` and `--stack`. `q` or `Esc` quits the view.
 
+Preparation (sandbox home, project HEAD, overlay copy, filtered view mount) runs
+on a worker thread while the TUI draws a "Preparing sandbox" screen naming the
+current stage and the time left before it gives up, so a slow mount or copy is
+visible rather than a blank terminal. Preparation is abandoned with exit code
+`125` after 300 seconds.
+
 When the TUI reports a hidden `.env*` denial, it stops the denied Run and asks
 for confirmation. The prompt names the one-Run Policy change
 (`allow_dotenv=true`) and warns that side effects from the denied Run may
@@ -450,8 +456,8 @@ The tests drive the built binary against throwaway directories with a fake
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
 - Limits and budgets: `tests/limits.rs`.
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
-- TUI and one-Run opt-in: `tests/allow_once.rs` and `tests/allow_once_pty.rs`
-  (the committed PTY test).
+- TUI and one-Run opt-in: `tests/allow_once.rs`, `tests/tui_prepare.rs` and
+  `tests/allow_once_pty.rs` (the committed PTY test).
 - Daemon Runs, attach and stop: `tests/daemon.rs`, `tests/stop.rs`,
   `tests/attach_pty.rs` (the committed PTY test) and `tests/daemon_cli.rs`. They
   cover survival of CLI exit, journal replay, whole-tree stop on both backends,

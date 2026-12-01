@@ -224,11 +224,40 @@ pub fn report_notices(notices: &[String]) {
     }
 }
 
+/// A step of [`prepare`], reported so a frontend can show progress instead of
+/// a blank terminal while a slow mount or overlay copy runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareStage {
+    Home,
+    Head,
+    Overlay,
+    View,
+}
+
+impl PrepareStage {
+    /// Human-readable description shown while the step runs.
+    pub fn label(self) -> &'static str {
+        match self {
+            PrepareStage::Home => "creating the sandbox home",
+            PrepareStage::Head => "recording the project HEAD",
+            PrepareStage::Overlay => "copying the project into an overlay",
+            PrepareStage::View => "mounting the filtered project view",
+        }
+    }
+}
+
+fn report_stage(progress: &mut Option<&mut dyn FnMut(PrepareStage)>, stage: PrepareStage) {
+    if let Some(report) = progress.as_mut() {
+        report(stage);
+    }
+}
+
 /// Start a resolved Run: copy the Overlay and mount the filtered view if required.
 pub fn prepare(
     resolved: ResolvedRun,
     command: Vec<String>,
     events: Option<mpsc::UnboundedSender<Event>>,
+    mut progress: Option<&mut dyn FnMut(PrepareStage)>,
 ) -> Result<PreparedRun, String> {
     let ResolvedRun {
         mut policy,
@@ -238,9 +267,11 @@ pub fn prepare(
         overlay_run_dir,
         ..
     } = resolved;
+    report_stage(&mut progress, PrepareStage::Home);
     policy
         .activate_sandbox_home()
         .map_err(|err| err.to_string())?;
+    report_stage(&mut progress, PrepareStage::Head);
     snapshot.head = git_head(&policy.project);
     for reason in &plan.unenforced {
         eprintln!("agentbox: not enforced: {reason}");
@@ -251,6 +282,7 @@ pub fn prepare(
     let _ = std::io::stderr().flush();
 
     if let Some(run_dir) = overlay_run_dir {
+        report_stage(&mut progress, PrepareStage::Overlay);
         let id = &snapshot.run_id;
         agentbox_core::overlay::create(
             &policy.project,
@@ -265,6 +297,7 @@ pub fn prepare(
 
     let mut view = None;
     if hide_dotenv {
+        report_stage(&mut progress, PrepareStage::View);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())

@@ -9,6 +9,8 @@
 
 // allow: SIZE_OK — shared CLI test harness; task T3 mandates one file for all helpers.
 
+pub mod pty;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

@@ -166,7 +166,7 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         Err(err) => return fail(&err),
     };
     setup::report_notices(&resolved.notices);
-    let prepared = match setup::prepare(resolved, command, None) {
+    let prepared = match setup::prepare(resolved, command, None, None) {
         Ok(prepared) => prepared,
         Err(err) => return fail(&err),
     };

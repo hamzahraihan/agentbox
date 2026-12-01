@@ -107,7 +107,7 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
         Ok::<(), String>(())
     });
 
-    let prepared = match setup::prepare(resolved, command, Some(tx.clone())) {
+    let prepared = match setup::prepare(resolved, command, Some(tx.clone()), None) {
         Ok(prepared) => prepared,
         Err(err) => {
             let _ = publish(&dir, status, Some(err.clone()));

@@ -85,6 +85,59 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// A startup step reported by the preparation worker.
+enum Prep {
+    Stage(&'static str),
+    Notices(Vec<String>),
+    Ready(Box<setup::PreparedRun>),
+    Failed(String),
+}
+
+/// Upper bound on sandbox preparation. A hung FUSE mount would otherwise sit
+/// behind a blank alternate screen forever; the filtered-view watchdog unmounts
+/// when this process exits, so giving up leaves no mount behind.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Restore the terminal before reporting a startup failure, so the message is
+/// readable instead of vanishing with the alternate screen.
+fn abort(guard: TerminalGuard, message: &str) -> i32 {
+    drop(guard);
+    crate::fail(message)
+}
+
+/// The body of the preparation screen: what is starting now, and how long the
+/// TUI will wait before giving up.
+fn preparing_text(stage: &str, notices: &[String], elapsed: Duration) -> String {
+    let mut text = String::new();
+    for notice in notices {
+        text.push_str(notice);
+        text.push('\n');
+    }
+    if !notices.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(stage);
+    text.push_str(&format!(
+        "\nelapsed: {}s (gives up after {}s)",
+        elapsed.as_secs(),
+        PREPARE_TIMEOUT.as_secs()
+    ));
+    text
+}
+
+fn draw_preparing(frame: &mut ratatui::Frame, stage: &str, notices: &[String], elapsed: Duration) {
+    frame.render_widget(
+        Paragraph::new(preparing_text(stage, notices, elapsed))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Preparing sandbox"),
+            )
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+        frame.area(),
+    );
+}
+
 fn draw(frame: &mut ratatui::Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -162,30 +215,76 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     let restart_flags = flags.clone();
     let restart_command = command.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-    let resolved = match setup::resolve_run(&flags, setup::host_plan_probe) {
-        Ok(resolved) => resolved,
-        Err(err) => return crate::fail(&err),
-    };
-    setup::report_notices(&resolved.notices);
-    let prepared = match setup::prepare(resolved, command, Some(tx.clone())) {
-        Ok(prepared) => prepared,
-        Err(err) => return crate::fail(&err),
-    };
-    let project = prepared.policy.project.clone();
 
     if let Err(err) = enable_raw_mode() {
         return crate::fail(&format!("cannot enable raw mode: {err}"));
     }
-    let _guard = TerminalGuard;
+    let guard = TerminalGuard;
     if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
-        return crate::fail(&format!("cannot enter alternate screen: {err}"));
+        return abort(guard, &format!("cannot enter alternate screen: {err}"));
     }
     let mut terminal = match Terminal::new(CrosstermBackend::new(io::stdout())) {
         Ok(terminal) => terminal,
-        Err(err) => return crate::fail(&format!("cannot create terminal: {err}")),
+        Err(err) => return abort(guard, &format!("cannot create terminal: {err}")),
     };
 
+    // Resolving and preparing happen on a worker thread so this one can keep
+    // drawing: a slow mount or overlay copy must never leave a blank screen.
+    let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<Prep>();
+    {
+        let prep_flags = flags.clone();
+        let prep_command = command.clone();
+        let mount_tx = tx.clone();
+        let reporter = prep_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let outcome = (|| -> Result<setup::PreparedRun, String> {
+                let resolved = setup::resolve_run(&prep_flags, setup::host_plan_probe)?;
+                let _ = reporter.send(Prep::Notices(resolved.notices.clone()));
+                let mut report = |stage: setup::PrepareStage| {
+                    let _ = reporter.send(Prep::Stage(stage.label()));
+                };
+                setup::prepare(resolved, prep_command, Some(mount_tx), Some(&mut report))
+            })();
+            let _ = match outcome {
+                Ok(prepared) => prep_tx.send(Prep::Ready(Box::new(prepared))),
+                Err(err) => prep_tx.send(Prep::Failed(err)),
+            };
+        });
+    }
+
+    let start = std::time::Instant::now();
+    let mut stage = "resolving the policy";
+    let mut notices: Vec<String> = Vec::new();
+    let prepared = loop {
+        if let Err(err) =
+            terminal.draw(|frame| draw_preparing(frame, stage, &notices, start.elapsed()))
+        {
+            return abort(guard, &format!("cannot draw TUI: {err}"));
+        }
+        if start.elapsed() >= PREPARE_TIMEOUT {
+            return abort(
+                guard,
+                &format!(
+                    "sandbox preparation timed out after {}s while {stage}",
+                    PREPARE_TIMEOUT.as_secs()
+                ),
+            );
+        }
+        tokio::select! {
+            message = prep_rx.recv() => match message {
+                Some(Prep::Stage(label)) => stage = label,
+                Some(Prep::Notices(more)) => notices = more,
+                Some(Prep::Ready(prepared)) => break *prepared,
+                Some(Prep::Failed(err)) => return abort(guard, &err),
+                None => return abort(guard, "sandbox preparation ended without a Run"),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    };
+    let project = prepared.policy.project.clone();
+
     let mut app = App::default();
+    app.runs.extend(notices);
     for record in violations::read_tail(Some(20)).unwrap_or_default() {
         let kind = record
             .get("kind")
@@ -223,6 +322,9 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                         Decision::Decline => {
                             app.pending = None;
                             app.runs.push("allow once declined".to_string());
+                            // Redraw before the channel closes, otherwise the
+                            // modal frame is the last thing the user sees.
+                            continue;
                         }
                         Decision::Approve => {
                             app.pending = None;
@@ -238,10 +340,12 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                     }
                                 };
                             setup::report_notices(&resolved.notices);
+                            app.runs.extend(resolved.notices.iter().cloned());
                             match setup::prepare(
                                 resolved,
                                 restart_command.clone(),
                                 Some(next_tx.clone()),
+                                None,
                             ) {
                                 Ok(next) => {
                                     app.runs.push(
@@ -264,6 +368,8 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                     return 125;
                                 }
                             }
+                            // Show the restart line and the new panes at once.
+                            continue;
                         }
                     }
                 }
@@ -488,6 +594,26 @@ mod tests {
             text.contains("side effects from the denied Run may repeat"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn preparing_screen_names_every_stage_and_the_timeout() {
+        let notices = vec!["policy opt-out: .env* files are visible".to_string()];
+        for stage in [
+            setup::PrepareStage::Home,
+            setup::PrepareStage::Head,
+            setup::PrepareStage::Overlay,
+            setup::PrepareStage::View,
+        ] {
+            let text = preparing_text(stage.label(), &notices, Duration::from_secs(7));
+            assert!(text.contains(stage.label()), "{text}");
+            assert!(
+                text.contains("policy opt-out: .env* files are visible"),
+                "{text}"
+            );
+            assert!(text.contains("elapsed: 7s"), "{text}");
+            assert!(text.contains("gives up after 300s"), "{text}");
+        }
     }
 
     #[test]
