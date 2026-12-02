@@ -452,9 +452,14 @@ def prepare_profile(opencode: str, task: str, run_name: str) -> Path:
                 _copy_tree(item, config_dst / name)
 
     data_dst = profile / "data"
-    for cache in (Path.home() / ".cache" / "opencode", Path.home() / ".local" / "share" / "opencode"):
-        if cache.is_dir() and not cache.is_symlink():
-            _copy_tree(cache, data_dst)
+    cache_src = Path.home() / ".local" / "share" / "opencode"
+    if cache_src.is_dir() and not cache_src.is_symlink():
+        _copy_tree(cache_src, data_dst)
+
+    plugins_dst = profile / "cache"
+    plugins_src = Path.home() / ".cache" / "opencode"
+    if plugins_src.is_dir() and not plugins_src.is_symlink():
+        _copy_tree(plugins_src, plugins_dst)
 
     task_file = profile / "task.txt"
     task_file.write_text(task, encoding="utf-8")
@@ -486,7 +491,8 @@ def build_bootstrap(profile: Path, opencode: str, model: str, agent: str | None)
         "set -eu",
         'mkdir -p "$HOME/.config/opencode"',
         "if [ -d " + p + "/config ]; then cp -a " + p + "/config/. \"$HOME/.config/opencode/\"; fi",
-        "if [ -d " + p + "/data ]; then mkdir -p \"$HOME/.local/share\"; cp -a " + p + "/data/. \"$HOME/.local/share/\"; fi",
+        "if [ -d " + p + "/data ]; then mkdir -p \"$HOME/.local/share/opencode\"; cp -a " + p + "/data/. \"$HOME/.local/share/opencode/\"; fi",
+        "if [ -d " + p + "/cache ]; then mkdir -p \"$HOME/.cache/opencode\"; cp -a " + p + "/cache/. \"$HOME/.cache/opencode/\"; fi",
         oc + " auth import < " + p + "/auth.json",
         oc + " run --model " + model_q
         + (" --agent " + shlex.quote(agent) if agent else "")

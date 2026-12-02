@@ -673,6 +673,27 @@ class ProfileTests(BridgeTestCase):
         self.assertIn("OpenCode profile missing", payload["summary"])
         self.assertEqual(self.h.calls("run"), [])
 
+    def test_plugin_cache_and_data_restore_to_xdg_dirs(self) -> None:
+        cache = self.h.home / ".cache" / "opencode" / "plugins"
+        cache.mkdir(parents=True)
+        (cache / "plugin.js").write_text("plugin\n", encoding="utf-8")
+        data = self.h.home / ".local" / "share" / "opencode" / "storage"
+        data.mkdir(parents=True)
+        (data / "state.json").write_text("{}\n", encoding="utf-8")
+
+        self.h.set_behavior(execute_bootstrap=True)
+        payload, is_error = self.call_task()
+        self.assertFalse(is_error)
+        self.assertEqual(payload["status"], "success")
+
+        home = self.h.bin / "bootstrap-home"
+        self.assertTrue((home / ".cache" / "opencode" / "plugins" / "plugin.js").is_file())
+        self.assertTrue(
+            (home / ".local" / "share" / "opencode" / "storage" / "state.json").is_file()
+        )
+        self.assertFalse((home / ".local" / "share" / "opencode" / "plugins").exists())
+        self.assertFalse((home / ".local" / "share" / "plugins").exists())
+
     def test_profile_lifecycle(self) -> None:
         self.h.set_behavior(inspect_profile=True)
         payload, is_error = self.call_task(task="fix the bug")
