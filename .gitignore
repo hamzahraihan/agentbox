@@ -16,3 +16,10 @@
 .DS_Store
 Thumbs.db
 *.log
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Deepwork session state (local only)
+.slim/deepwork/
