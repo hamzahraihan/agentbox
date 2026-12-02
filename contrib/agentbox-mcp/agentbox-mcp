@@ -662,7 +662,8 @@ def run_task(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             command += limit_flags(params["resource_profile"])
             command += ["--", "sh", "-c", bootstrap]
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(str(log_path), "a", encoding="utf-8") as stderr_file:
+            fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as stderr_file:
                 process = subprocess.Popen(
                     command, stdout=subprocess.PIPE, stderr=stderr_file,
                     text=True, errors="replace",
@@ -713,12 +714,33 @@ def run_task(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     finally:
         if profile is not None:
             shutil.rmtree(str(profile), ignore_errors=True)
+        finalize_log(log_path)
+
+
+LOG_LIMIT = 256 * 1024
+
+
+def finalize_log(path: Path) -> None:
+    """Rewrite the per-run stderr log redacted and bounded for retention."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    cleaned = redact(text)
+    if len(cleaned) > LOG_LIMIT:
+        cleaned = cleaned[-LOG_LIMIT:]
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(cleaned)
+    except OSError:
+        return
 
 
 def _log_tail(path: Path) -> str:
-    """Read a bounded, redacted tail of the per-run stderr log."""
+    """Read a bounded tail of the per-run stderr log, redacted again on read."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace")[-4000:]
+        return redact(path.read_text(encoding="utf-8", errors="replace"))[-4000:]
     except OSError:
         return ""
 

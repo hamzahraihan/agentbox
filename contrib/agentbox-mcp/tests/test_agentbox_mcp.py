@@ -130,6 +130,9 @@ def main():
     if mode == "run":
         if behavior.get("inspect_profile"):
             inspect_profile(argv[-1])
+        if behavior.get("stderr_text"):
+            sys.stderr.write(behavior["stderr_text"])
+            sys.stderr.flush()
         if behavior.get("execute_bootstrap"):
             run_bootstrap(argv[-1], behavior)
         for event in behavior.get("events", []):
@@ -693,6 +696,20 @@ class ProfileTests(BridgeTestCase):
         )
         self.assertFalse((home / ".local" / "share" / "opencode" / "plugins").exists())
         self.assertFalse((home / ".local" / "share" / "plugins").exists())
+
+    def test_retained_log_is_redacted_and_private(self) -> None:
+        self.h.set_behavior(stderr_text="token sk-fake-1234567890123456\n")
+        payload, is_error = self.call_task()
+        self.assertFalse(is_error)
+        self.assertEqual(payload["status"], "success")
+
+        logs = list((self.h.state / "logs").glob("*.log"))
+        self.assertEqual(len(logs), 1)
+        text = logs[0].read_text(encoding="utf-8")
+        self.assertNotIn("sk-fake-1234567890123456", text)
+        self.assertIn("[REDACTED]", text)
+        self.assertEqual(oct(logs[0].stat().st_mode & 0o777), "0o600")
+        self.assertNotIn("sk-fake-1234567890123456", json.dumps(payload))
 
     def test_profile_lifecycle(self) -> None:
         self.h.set_behavior(inspect_profile=True)
