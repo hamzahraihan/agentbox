@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""agentbox-mcp: a stdio MCP bridge that runs full-profile OpenCode tasks in agentbox Runs.
+
+The bridge is deliberately small and uses only the Python standard library. It
+speaks JSON-RPC 2.0 over newline-delimited stdio, exposes two tools, and maps
+agentbox's public --json event stream and exit codes into structured results.
+It never weakens an agentbox Policy: every Run uses --agent opencode,
+--net proxy, explicit resource limits, and no --best-effort flag.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.11+ is required in WSL
+    tomllib = None
+
+
+VERSION = "1.0.0"
+PROTOCOL_VERSION = "2024-11-05"
+
+STATE_DIR = Path(
+    os.environ.get(
+        "AGENTBOX_MCP_STATE_DIR", str(Path.home() / ".local" / "state" / "agentbox-mcp")
+    )
+)
+ALLOW_MNT = os.environ.get("AGENTBOX_MCP_ALLOW_MNT") == "1"
+E2E = os.environ.get("AGENTBOX_MCP_E2E") == "1"
+
+WIN_SEP = chr(92)
+CONFIG_FILES = (
+    "opencode.json",
+    "opencode.jsonc",
+    "oh-my-opencode-slim.json",
+    "oh-my-opencode-slim.jsonc",
+)
+PROFILE_DIRS = ("agents", "skills", "oh-my-opencode-slim", "commands", "plugins")
+
+RESOURCE_PROFILES = {
+    "light": {
+        "memory": 4 * 1024 ** 3,
+        "cpu": 300,
+        "process": 128,
+        "file_size": 256 * 1024 ** 2,
+        "output_size": 25 * 1024 ** 2,
+        "max_files_changed": 200,
+        "max_processes_spawned": 256,
+    },
+    "coding": {
+        "memory": 8 * 1024 ** 3,
+        "cpu": 1800,
+        "process": 256,
+        "file_size": 512 * 1024 ** 2,
+        "output_size": 50 * 1024 ** 2,
+        "max_files_changed": 500,
+        "max_processes_spawned": 512,
+    },
+    "heavy": {
+        "memory": 16 * 1024 ** 3,
+        "cpu": 3600,
+        "process": 512,
+        "file_size": 1024 ** 3,
+        "output_size": 100 * 1024 ** 2,
+        "max_files_changed": 1000,
+        "max_processes_spawned": 1024,
+    },
+}
+
+SECRET_PATTERNS = [
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}", re.I), "[REDACTED]"),
+    (
+        re.compile(r"(?i)(api[_-]?key|token|secret|password)[=:]\s*[^\s,;]{12,}"),
+        r"\1=[REDACTED]",
+    ),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._-]+", re.I), "Bearer [REDACTED]"),
+]
+ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[A-Za-z]")
+EXTRA_SECRETS: set[str] = set()
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "sandbox_task",
+        "description": (
+            "Run a full-profile OpenCode task inside an agentbox sandbox. "
+            "The Project folder is changed in place and a Snapshot is taken first."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Absolute WSL Project folder"},
+                "task": {"type": "string", "description": "Task text for OpenCode"},
+                "model": {"type": "string", "description": "provider/model with optional #variant"},
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "default": 3600,
+                },
+                "agent": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Optional OpenCode agent name",
+                },
+                "resource_profile": {
+                    "type": "string",
+                    "enum": ["light", "coding", "heavy"],
+                    "default": "coding",
+                },
+            },
+            "required": ["project", "task", "model"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sandbox_undo",
+        "description": "Restore the Project folder from an agentbox Snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Absolute WSL Project folder"},
+                "snapshot": {"type": "string", "description": "Optional Snapshot id; omit for latest"},
+            },
+            "required": ["project"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+class BusyError(Exception):
+    """A global or per-project task lock is already held."""
+
+
+class BridgeError(Exception):
+    """A prerequisite or bridge step failed and must be reported, never hidden."""
+
+
+def log(message: str) -> None:
+    """Write a diagnostic to stderr; stdout is reserved for JSON-RPC."""
+    sys.stderr.write("agentbox-mcp: " + redact(str(message)) + "\n")
+    sys.stderr.flush()
+
+
+def send(message: dict[str, Any]) -> None:
+    """Write one newline-delimited JSON-RPC message to stdout and flush it."""
+    sys.stdout.write(json.dumps(message, separators=(",", ":"), sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def redact(text: str) -> str:
+    """Remove known credential shapes from text before it is returned or logged."""
+    result = ANSI_RE.sub("", str(text))
+    for secret in EXTRA_SECRETS:
+        result = result.replace(secret, "[REDACTED]")
+    for pattern, replacement in SECRET_PATTERNS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
+def remember_auth_secrets(text: str) -> None:
+    """Remember exact strings from the auth export so logs cannot echo them."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return
+
+    def walk(value: Any) -> None:
+        if isinstance(value, str):
+            if len(value) >= 12 and "/" not in value and not value.startswith("http"):
+                EXTRA_SECRETS.add(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(data)
+
+
+def content(result: dict[str, Any], is_error: bool = False) -> dict[str, Any]:
+    """Wrap a structured tool result in a single MCP text content block."""
+    return {
+        "content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
+        "isError": bool(is_error),
+    }
+
+
+def task_result(
+    status: str,
+    *,
+    exit_code: Any = None,
+    project: Any = None,
+    run_id: Any = None,
+    model: Any = None,
+    changed_files: Any = None,
+    summary: str = "",
+    log_tail: str = "",
+    limits: Any = None,
+    warnings: Any = None,
+) -> dict[str, Any]:
+    """Build the exact JSON object returned by sandbox_task."""
+    return {
+        "status": status,
+        "exit_code": exit_code,
+        "project": project,
+        "run_id": run_id,
+        "model": model,
+        "changed_files": changed_files,
+        "summary": redact(summary)[:300],
+        "log_tail": redact(log_tail)[-4000:],
+        "limits": limits or {},
+        "warnings": warnings or [],
+    }
+
+
+def error_response(id_: Any, code: int, message: str) -> dict[str, Any]:
+    """Build a JSON-RPC error response."""
+    return {
+        "jsonrpc": "2.0",
+        "id": id_,
+        "error": {"code": code, "message": redact(message)},
+    }
+
+
+def validate_project(raw: Any) -> tuple[str | None, str | None]:
+    """Validate and canonicalize a Project folder, rejecting unsafe roots."""
+    if not isinstance(raw, str) or not raw:
+        return None, "project must be a non-empty absolute WSL path"
+    if raw.startswith(WIN_SEP * 2) or WIN_SEP in raw or (len(raw) > 1 and raw[1] == ":"):
+        return None, "project must be a WSL Linux path, not a Windows path"
+    if not raw.startswith("/"):
+        return None, "project must be an absolute WSL path"
+    try:
+        canonical = os.path.realpath(raw)
+    except OSError as exc:
+        return None, "cannot resolve project: " + str(exc)
+    home = os.path.realpath(str(Path.home()))
+    if canonical in ("/", "/home", "/root", home) or home.startswith(canonical.rstrip("/") + "/"):
+        return None, "refusing project root, home directory, or an ancestor of home"
+    if canonical.startswith("/mnt/") and not ALLOW_MNT:
+        return None, "project under /mnt/* is refused unless AGENTBOX_MCP_ALLOW_MNT=1"
+    if not os.path.isdir(canonical):
+        return None, "project is not an existing directory"
+    return canonical, None
+
+
+def validate_task(args: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate sandbox_task inputs before any filesystem or process work."""
+    if not isinstance(args, dict):
+        return None, "arguments must be an object"
+    allowed = {"project", "task", "model", "timeout_seconds", "agent", "resource_profile"}
+    extra = set(args) - allowed
+    if extra:
+        return None, "unexpected arguments: " + ", ".join(sorted(extra))
+    for key in ("project", "task", "model"):
+        if not isinstance(args.get(key), str) or not args[key].strip():
+            return None, key + " is required and must be a non-empty string"
+    if "\x00" in args["task"] or "\x00" in args["model"]:
+        return None, "task and model must not contain NUL bytes"
+    timeout = args.get("timeout_seconds", 3600)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= 86400:
+        return None, "timeout_seconds must be an integer between 60 and 86400"
+    profile = args.get("resource_profile", "coding")
+    if profile not in RESOURCE_PROFILES:
+        return None, "resource_profile must be light, coding, or heavy"
+    agent = args.get("agent")
+    if agent is not None and (
+        not isinstance(agent, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", agent)
+    ):
+        return None, "agent must be a simple OpenCode agent name"
+    project, problem = validate_project(args["project"])
+    if problem:
+        return None, problem
+    return {
+        "project": project,
+        "task": args["task"],
+        "model": args["model"],
+        "timeout_seconds": timeout,
+        "agent": agent,
+        "resource_profile": profile,
+    }, None
+
+
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """Hold a non-blocking advisory lock that the OS releases on process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise BusyError(str(exc)) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def acquire_locks(project: str) -> Any:
+    """Acquire the global task lock and then the per-project lock."""
+    digest = hashlib.sha256(project.encode("utf-8")).hexdigest()
+    return _lock_pair(STATE_DIR / "task.lock", STATE_DIR / "locks" / (digest + ".lock"))
+
+
+@contextmanager
+def _lock_pair(global_path: Path, project_path: Path) -> Iterator[None]:
+    with file_lock(global_path):
+        with file_lock(project_path):
+            yield
+
+
+def profile_source() -> Path:
+    """Locate the WSL OpenCode config directory that is copied into the Run."""
+    override = os.environ.get("OPENCODE_CONFIG_DIR")
+    if override:
+        return Path(override)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "opencode"
+
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Copy a directory without following symlinks; skip sockets and FIFOs."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(str(src), followlinks=False):
+        rel = Path(root).relative_to(src)
+        target = dst / rel
+        target.mkdir(parents=True, exist_ok=True)
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        for name in files:
+            item = Path(root) / name
+            if item.is_symlink():
+                continue
+            try:
+                mode = item.stat().st_mode
+                if not (mode & 0o170000) in (0o100000,):
+                    continue
+                shutil.copy2(str(item), str(target / name))
+            except OSError:
+                continue
+
+
+def detect_profile_warnings() -> list[str]:
+    """Warn about host-only profile features that cannot work in the sandbox."""
+    warnings: list[str] = []
+    source = profile_source()
+    if source.is_dir():
+        for name in CONFIG_FILES:
+            candidate = source / name
+            if candidate.is_file():
+                try:
+                    text = candidate.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if "{env:" in text:
+                    warnings.append("profile has {env:...} references; the Run environment is scrubbed")
+                    break
+    if not (source / "agents").is_dir():
+        warnings.append("OpenCode profile has no agents directory; only built-in agents are available")
+    if not (source / "skills").is_dir():
+        warnings.append("OpenCode profile has no skills directory")
+    cache = Path.home() / ".cache" / "opencode"
+    if cache.exists() and cache.is_symlink():
+        warnings.append("OpenCode plugin cache is a symlink; it was not copied")
+    if not E2E:
+        warnings.append("full-profile auth is imported into the Run; use scoped provider keys")
+    return warnings
+
+
+def preflight() -> tuple[str, str, list[str], str | None]:
+    """Resolve prerequisites and fail closed with a precise missing component."""
+    agentbox = os.environ.get("AGENTBOX_MCP_AGENTBOX") or shutil.which("agentbox")
+    if not agentbox or not os.path.isfile(agentbox):
+        return "", "", [], "agentbox not found; install it and run 'agentbox doctor'"
+    if not (shutil.which("bwrap") or shutil.which("bubblewrap")):
+        return "", "", [], "bubblewrap not found; --net proxy fails closed without bwrap"
+    opencode = os.environ.get("AGENTBOX_MCP_OPENCODE") or shutil.which("opencode")
+    if not opencode or not os.path.isfile(opencode):
+        return "", "", [], "Linux-native opencode not found; install it inside WSL"
+    opencode = os.path.realpath(opencode)
+    if opencode.startswith("/mnt/"):
+        return "", "", [], "opencode resolves under /mnt/*; install the Linux-native build"
+    if not os.access(opencode, os.X_OK):
+        return "", "", [], "opencode is not executable: " + opencode
+    config = Path(
+        os.environ.get(
+            "AGENTBOX_MCP_CONFIG", str(Path.home() / ".config" / "agentbox" / "config.toml")
+        )
+    )
+    if not config.is_file():
+        return "", "", [], "agentbox proxy config missing: " + str(config)
+    if tomllib is None:
+        return "", "", [], "Python 3.11 or newer is required to read the proxy config"
+    try:
+        data = tomllib.loads(config.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return "", "", [], "cannot parse agentbox config: " + str(exc)
+    if not isinstance(data.get("proxy", {}).get("allow"), list) or not data["proxy"]["allow"]:
+        return "", "", [], "agentbox config has no [proxy] allow list"
+    credentials = data.get("credentials", {})
+    if not any(isinstance(value, dict) for value in credentials.values()):
+        return "", "", [], "agentbox config has no [credentials.NAME] entry for proxy mode"
+    source = profile_source()
+    if not source.is_dir():
+        return "", "", [], "OpenCode profile missing: " + str(source)
+    if not any(
+        (source / name).is_file() and not (source / name).is_symlink()
+        for name in CONFIG_FILES
+    ):
+        return "", "", [], (
+            "OpenCode profile has no config file in " + str(source)
+            + " (expected one of: " + ", ".join(CONFIG_FILES) + ")"
+        )
+    return agentbox, opencode, detect_profile_warnings(), None
+
+
+def prepare_profile(opencode: str, task: str, run_name: str) -> Path:
+    """Copy the bounded OpenCode profile and export auth into a private run dir."""
+    root = STATE_DIR / "profiles"
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    profile = root / run_name
+    profile.mkdir(mode=0o700)
+    os.chmod(profile, 0o700)
+
+    source = profile_source()
+    config_dst = profile / "config"
+    if source.is_dir():
+        config_dst.mkdir(mode=0o700)
+        for name in CONFIG_FILES:
+            item = source / name
+            if item.is_file() and not item.is_symlink():
+                shutil.copy2(str(item), str(config_dst / name))
+        for name in PROFILE_DIRS:
+            item = source / name
+            if item.is_dir() and not item.is_symlink():
+                _copy_tree(item, config_dst / name)
+
+    data_dst = profile / "data"
+    for cache in (Path.home() / ".cache" / "opencode", Path.home() / ".local" / "share" / "opencode"):
+        if cache.is_dir() and not cache.is_symlink():
+            _copy_tree(cache, data_dst)
+
+    task_file = profile / "task.txt"
+    task_file.write_text(task, encoding="utf-8")
+    os.chmod(task_file, 0o600)
+
+    exported = subprocess.run(
+        [opencode, "auth", "export"], capture_output=True, text=True, check=False
+    )
+    if exported.returncode != 0:
+        raise BridgeError(
+            "opencode auth export failed with exit " + str(exported.returncode)
+        )
+    if not exported.stdout.strip():
+        raise BridgeError("opencode auth export returned no data")
+    auth_file = profile / "auth.json"
+    auth_file.write_text(exported.stdout, encoding="utf-8")
+    os.chmod(auth_file, 0o600)
+    remember_auth_secrets(exported.stdout)
+    return profile
+
+
+def build_bootstrap(profile: Path, opencode: str, model: str, agent: str | None) -> str:
+    """Build the inner sh -c bootstrap that never interpolates the task text."""
+    p = shlex.quote(str(profile))
+    oc = shlex.quote(opencode)
+    model_q = shlex.quote(model)
+    task_q = shlex.quote(str(profile / "task.txt"))
+    lines = [
+        "set -eu",
+        'mkdir -p "$HOME/.config/opencode"',
+        "if [ -d " + p + "/config ]; then cp -a " + p + "/config/. \"$HOME/.config/opencode/\"; fi",
+        "if [ -d " + p + "/data ]; then mkdir -p \"$HOME/.local/share\"; cp -a " + p + "/data/. \"$HOME/.local/share/\"; fi",
+        oc + " auth import < " + p + "/auth.json",
+        oc + " run --model " + model_q
+        + (" --agent " + shlex.quote(agent) if agent else "")
+        + " -- \"$(cat " + task_q + ")\"",
+    ]
+    return "\n".join(lines)
+
+
+def limit_flags(profile_name: str) -> list[str]:
+    """Translate a resource profile into explicit agentbox limit flags."""
+    values = RESOURCE_PROFILES[profile_name]
+    return [
+        "--memory-limit", str(values["memory"]),
+        "--cpu-limit", str(values["cpu"]),
+        "--process-limit", str(values["process"]),
+        "--file-size-limit", str(values["file_size"]),
+        "--output-size-limit", str(values["output_size"]),
+        "--max-files-changed", str(values["max_files_changed"]),
+        "--max-processes-spawned", str(values["max_processes_spawned"]),
+    ]
+
+
+def parse_events(lines: list[str]) -> tuple[list[dict[str, Any]], str | None]:
+    """Parse version-1 agentbox JSON events; reject malformed or unknown streams."""
+    events: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            return events, "malformed agentbox event stream"
+        if not isinstance(obj, dict) or obj.get("version") != 1:
+            return events, "unknown agentbox event version"
+        events.append(obj)
+    return events, None
+
+
+def parse_timestamp(value: Any) -> dt.datetime | None:
+    """Parse an ISO string or epoch number from Snapshot metadata."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return dt.datetime.fromtimestamp(value, tz=dt.timezone.utc)
+        except (OSError, ValueError, OverflowError):
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def snapshot_ids(agentbox: str, project: str) -> list[str]:
+    """List Snapshot run ids, newest first, from agentbox log --tail."""
+    result = subprocess.run(
+        [agentbox, "log", "--project", project, "--tail"],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return []
+    ids: list[str] = []
+    for line in result.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict) and item.get("kind") == "snapshot" and item.get("run_id"):
+            ids.append(str(item["run_id"]))
+    return ids
+
+
+def find_run_id(
+    agentbox: str, project: str, before: list[str], start: float, end: float
+) -> str | None:
+    """Prefer a newly appeared Snapshot id; fall back to the run time window."""
+    after = snapshot_ids(agentbox, project)
+    for run_id in after:
+        if run_id not in before:
+            return run_id
+    result = subprocess.run(
+        [agentbox, "log", "--project", project, "--tail"],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return None
+    low = start - 5
+    high = end + 5
+    for line in result.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict) or item.get("kind") != "snapshot":
+            continue
+        when = parse_timestamp(item.get("started_at"))
+        if when is not None:
+            stamp = when.timestamp()
+            if low <= stamp <= high:
+                return item.get("run_id")
+    return None
+
+
+def changed_files(project: str) -> list[str] | None:
+    """List changed files for a git work tree, or null for a non-repo project."""
+    result = subprocess.run(
+        ["git", "-C", project, "status", "--porcelain"],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return None
+    files: set[str] = set()
+    for line in result.stdout.splitlines():
+        if len(line) > 3:
+            path = line[3:]
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1]
+            files.add(path.strip('"'))
+    return sorted(files)
+
+
+def map_status(code: int | None, timed_out: bool) -> str:
+    """Map the child exit code and timeout flag to a public status."""
+    if timed_out:
+        return "timeout"
+    if code == 0:
+        return "success"
+    if code == 123:
+        return "limit"
+    if code == 124:
+        return "timeout"
+    if code == 125:
+        return "setup_error"
+    return "failed"
+
+
+def run_task(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Execute the sandbox_task tool; return its result and MCP isError flag."""
+    params, problem = validate_task(args)
+    if problem:
+        return task_result("rejected", summary=problem), True
+    assert params is not None
+    project = params["project"]
+    model = params["model"]
+    started = time.time()
+    run_name = "run-" + str(int(started)) + "-" + str(os.getpid())
+    log_path = STATE_DIR / "logs" / (run_name + ".log")
+    profile: Path | None = None
+    try:
+        with acquire_locks(project):
+            agentbox, opencode, warnings, problem = preflight()
+            if problem:
+                return task_result("setup_error", project=project, model=model,
+                                   summary=problem, warnings=warnings), False
+            try:
+                profile = prepare_profile(opencode, params["task"], run_name)
+            except (BridgeError, OSError) as exc:
+                return task_result("setup_error", project=project, model=model,
+                                   summary=str(exc), warnings=warnings), False
+            before_ids = snapshot_ids(agentbox, project)
+            bootstrap = build_bootstrap(profile, opencode, model, params["agent"])
+            command = [
+                agentbox, "run", "--project", project,
+                "--agent", "opencode", "--net", "proxy",
+                "--timeout", str(params["timeout_seconds"]), "--json",
+            ]
+            command += limit_flags(params["resource_profile"])
+            command += ["--", "sh", "-c", bootstrap]
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(str(log_path), "a", encoding="utf-8") as stderr_file:
+                process = subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=stderr_file,
+                    text=True, errors="replace",
+                )
+                assert process.stdout is not None
+                stdout_lines = process.stdout.readlines()
+                process.stdout.close()
+                code = process.wait()
+            ended = time.time()
+            events, stream_problem = parse_events(stdout_lines)
+            if stream_problem:
+                return task_result(
+                    "setup_error", exit_code=code, project=project, model=model,
+                    summary=stream_problem, log_tail=_log_tail(log_path),
+                    limits=RESOURCE_PROFILES[params["resource_profile"]], warnings=warnings,
+                ), False
+            stdout_text = "\n".join(
+                str(item.get("text", "")) for item in events if item.get("type") == "stdout"
+            )
+            stderr_text = "\n".join(
+                str(item.get("text", "")) for item in events if item.get("type") == "stderr"
+            )
+            exited = next((item for item in events if item.get("type") == "exited"), {})
+            timed_out = bool(exited.get("timed_out"))
+            status = map_status(code, timed_out)
+            if code == 2 and not any(item.get("type") == "started" for item in events):
+                status = "setup_error"
+            summary_lines = [line.strip() for line in (stdout_text + "\n" + stderr_text).splitlines() if line.strip()]
+            result = task_result(
+                status,
+                exit_code=code,
+                project=project,
+                run_id=find_run_id(agentbox, project, before_ids, started, ended),
+                model=model,
+                changed_files=changed_files(project),
+                summary=summary_lines[-1] if summary_lines else status,
+                log_tail=_log_tail(log_path) + "\n" + stdout_text,
+                limits=RESOURCE_PROFILES[params["resource_profile"]],
+                warnings=warnings,
+            )
+            return result, False
+    except BusyError:
+        return task_result("busy", project=project, model=model,
+                           summary="a task is already running for this bridge"), True
+    except (OSError, ValueError) as exc:
+        return task_result("setup_error", project=project, model=model,
+                           summary=str(exc)), False
+    finally:
+        if profile is not None:
+            shutil.rmtree(str(profile), ignore_errors=True)
+
+
+def _log_tail(path: Path) -> str:
+    """Read a bounded, redacted tail of the per-run stderr log."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[-4000:]
+    except OSError:
+        return ""
+
+
+def run_undo(args: Any) -> tuple[dict[str, Any], bool]:
+    """Execute the sandbox_undo tool; return its result and MCP isError flag."""
+    if not isinstance(args, dict):
+        return {"status": "rejected", "summary": "arguments must be an object"}, True
+    extra = set(args) - {"project", "snapshot"}
+    if extra:
+        return {"status": "rejected", "summary": "unexpected arguments: " + ", ".join(sorted(extra))}, True
+    project, problem = validate_project(args.get("project"))
+    if problem:
+        return {"status": "rejected", "summary": problem}, True
+    assert project is not None
+    snapshot = args.get("snapshot")
+    if snapshot is not None and (not isinstance(snapshot, str) or not snapshot):
+        return {"status": "rejected", "summary": "snapshot must be a non-empty string"}, True
+    try:
+        with acquire_locks(project):
+            agentbox = os.environ.get("AGENTBOX_MCP_AGENTBOX") or shutil.which("agentbox")
+            if not agentbox:
+                return {"status": "setup_error", "summary": "agentbox not found"}, False
+            command = [agentbox, "undo", "--project", project]
+            if snapshot:
+                command += ["--snapshot", snapshot]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            text = (result.stdout + "\n" + result.stderr).strip()
+            codes = {0: "success", 2: "no_snapshot", 125: "setup_error"}
+            status = codes.get(result.returncode, "failed")
+            payload = {
+                "status": status,
+                "exit_code": result.returncode,
+                "project": project,
+                "snapshot": snapshot,
+                "summary": redact(text.splitlines()[-1] if text else status)[:300],
+                "log_tail": redact(text)[-4000:],
+            }
+            if "commit" in text.lower():
+                payload["warning"] = "undo restores files, not git history; review commits"
+            return payload, False
+    except BusyError:
+        return {"status": "busy", "project": project, "summary": "a task is running for this project"}, True
+    except OSError as exc:
+        return {"status": "setup_error", "summary": str(exc)}, False
+
+
+def process_message(message: Any) -> dict[str, Any] | None:
+    """Dispatch one JSON-RPC message and return a response, or None for a notification."""
+    if not isinstance(message, dict):
+        return error_response(None, -32600, "Invalid Request")
+    id_ = message.get("id")
+    method = message.get("method")
+    if id_ is None:
+        return None
+    if method == "initialize":
+        requested = (message.get("params") or {}).get("protocolVersion")
+        return {
+            "jsonrpc": "2.0", "id": id_,
+            "result": {
+                "protocolVersion": requested or PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "agentbox-mcp", "version": VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": id_, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": id_, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        params = message.get("params") or {}
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        if name == "sandbox_task":
+            result, is_error = run_task(arguments)
+        elif name == "sandbox_undo":
+            result, is_error = run_undo(arguments)
+        else:
+            return error_response(id_, -32602, "unknown tool: " + str(name))
+        return {"jsonrpc": "2.0", "id": id_, "result": content(result, is_error)}
+    return error_response(id_, -32601, "unknown method: " + str(method))
+
+
+def pid_alive(pid: int) -> bool:
+    """Best-effort liveness check for a profile owner, tolerant of permissions."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def cleanup_stale_profiles() -> None:
+    """Remove profiles older than 24 hours, or orphaned for over 10 minutes."""
+    root = STATE_DIR / "profiles"
+    if not root.is_dir():
+        return
+    now = time.time()
+    for entry in root.iterdir():
+        try:
+            if not entry.is_dir():
+                continue
+            age = now - entry.stat().st_mtime
+            match = re.fullmatch(r"run-(\d+)-(\d+)", entry.name)
+            orphaned = False
+            if match:
+                age_from_name = now - int(match.group(1))
+                orphaned = age_from_name > 600 and not pid_alive(int(match.group(2)))
+            if age > 86400 or orphaned:
+                shutil.rmtree(str(entry), ignore_errors=True)
+        except (OSError, ValueError):
+            continue
+
+
+def main() -> int:
+    """Run the stdio MCP server until stdin closes."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o700)
+        cleanup_stale_profiles()
+    except OSError as exc:
+        log("cannot initialize state directory: " + str(exc))
+        return 1
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            send(error_response(None, -32700, "Parse error"))
+            continue
+        try:
+            response = process_message(message)
+        except Exception as exc:  # bridge failures are reported, never silent
+            log("bridge failure: " + str(exc))
+            response = error_response(
+                message.get("id") if isinstance(message, dict) else None,
+                -32603, "bridge failure: " + str(exc),
+            )
+        if response is not None:
+            send(response)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

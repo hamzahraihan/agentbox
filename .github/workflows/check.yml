@@ -35,3 +35,13 @@ jobs:
           dpkg-query -W bubblewrap fuse3 2>/dev/null || true
       - name: Run full check
         run: ./scripts/check.sh
+
+  mcp-bridge:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run bridge tests
+        run: python3 -m unittest discover -s contrib/agentbox-mcp/tests -v

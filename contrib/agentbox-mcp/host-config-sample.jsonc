@@ -1,0 +1,56 @@
+{
+  // Host OpenCode V2 config (Windows side). Copy the relevant tables into
+  // C:\Users\<you>\.config\opencode\opencode.jsonc. The bridge never edits this.
+  "mcp": {
+    "servers": {
+      "agentbox": {
+        "type": "local",
+        "command": [
+          "wsl.exe", "-d", "Ubuntu-24.04", "--", "bash", "-c",
+          "exec python3 -u /home/hamzah_raihan/.local/bin/agentbox-mcp"
+        ],
+        "protocol": "legacy",
+        // 25 h ceiling: the tool allows timeout_seconds up to 86400 s, so the
+        // host must wait longer than that or it kills the client while the Run
+        // keeps writing. Default tool timeout is 3600 s (see sandbox_task).
+        "timeout": { "startup": 60000, "execution": 90000000 }
+      }
+    }
+  },
+  "agents": {
+    // The primary agent may read and plan, but never edits or runs commands
+    // itself, and it has no agentbox MCP grant. Only sandboxed may execute.
+    "primary": {
+      "description": "Planning-only host agent; delegates all changes to sandboxed",
+      "mode": "primary",
+      "mcps": [],
+      "permissions": [
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "sandboxed", "effect": "allow" }
+      ]
+    },
+    "sandboxed": {
+      "description": "Delegates implementation to a full-profile OpenCode Run inside agentbox",
+      "mode": "subagent",
+      "mcps": ["agentbox"],
+      "permissions": [
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "deny" },
+        { "action": "glob", "resource": "*", "effect": "deny" },
+        { "action": "grep", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "agentbox_sandbox_task", "resource": "*", "effect": "allow" },
+        { "action": "agentbox_sandbox_undo", "resource": "*", "effect": "allow" }
+      ],
+      "prompt": "You are the only agent allowed to change files. Collect the project path, task and model, then call agentbox_sandbox_task. Report its JSON result; call agentbox_sandbox_undo only when the user asks to restore a Snapshot."
+    }
+  }
+}
