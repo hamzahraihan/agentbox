@@ -122,7 +122,15 @@ def inspect_profile(bootstrap):
 
 def main():
     argv = sys.argv[1:]
-    record({"mode": argv[0] if argv else None, "argv": [sys.argv[0]] + argv})
+    try:
+        stdin_target = os.readlink("/proc/self/fd/0")
+    except OSError:
+        stdin_target = None
+    record({
+        "mode": argv[0] if argv else None,
+        "argv": [sys.argv[0]] + argv,
+        "stdin": stdin_target,
+    })
     behavior = read_behavior()
     if not argv:
         return 1
@@ -207,6 +215,9 @@ def main():
     if argv[:2] == ["auth", "import"]:
         record({"mode": "auth-import", "stdin": sys.stdin.read()})
         return 0
+    if argv[:2] == ["service", "set"]:
+        record({"mode": "service-set", "argv": argv})
+        return 0
     if argv and argv[0] == "run":
         record({"mode": "run", "argv": argv})
         return 0
@@ -282,7 +293,7 @@ class Harness:
 
         self.config.write_text(
             '[proxy]\nallow = ["api.example.com"]\n\n'
-            '[credentials.test]\nheader = "authorization"\nvalue = "Bearer test"\n',
+            '[credentials.test]\nhost = "api.example.com"\nheader = "authorization"\nvalue = "Bearer test"\n',
             encoding="utf-8",
         )
 
@@ -559,6 +570,7 @@ class RunContractTests(BridgeTestCase):
 
         argv = self.h.last_call("run")["argv"]
         self.assertEqual(argv[1], "run")
+        self.assertEqual(self.h.last_call("run")["stdin"], "/dev/null")
         self.assertEqual(flag_value(argv, "--project"), os.path.realpath(str(self.h.project)))
         self.assertEqual(flag_value(argv, "--agent"), "opencode")
         self.assertEqual(flag_value(argv, "--net"), "proxy")
@@ -568,7 +580,7 @@ class RunContractTests(BridgeTestCase):
         self.assertEqual(argv.count("--net"), 1)
 
         expected_limits = {
-            "--memory-limit": "4294967296",
+            "--memory-limit": "25769803776",
             "--cpu-limit": "300",
             "--process-limit": "128",
             "--file-size-limit": "268435456",
@@ -578,7 +590,7 @@ class RunContractTests(BridgeTestCase):
         }
         for flag, value in expected_limits.items():
             self.assertEqual(flag_value(argv, flag), value)
-        self.assertEqual(payload["limits"]["memory"], 4294967296)
+        self.assertEqual(payload["limits"]["memory"], 25769803776)
         self.assertEqual(payload["limits"]["max_processes_spawned"], 256)
 
         separator = argv.index("--")
@@ -589,6 +601,10 @@ class RunContractTests(BridgeTestCase):
         self.assertIn("--agent", bootstrap)
         self.assertNotIn("--net on", bootstrap)
         self.assertNotIn("--net install", bootstrap)
+        # The fresh sandbox HOME must set its own service port before the
+        # service can start; the host service.json must not survive the copy.
+        self.assertIn("opencode service set port", bootstrap)
+        self.assertIn("rm -f \"$HOME/.config/opencode/service.json\"", bootstrap)
 
     def test_exit_code_mapping(self) -> None:
         cases = {0: "success", 123: "limit", 124: "timeout", 125: "setup_error", 7: "failed"}
@@ -676,7 +692,26 @@ class ProfileTests(BridgeTestCase):
         self.assertIn("OpenCode profile missing", payload["summary"])
         self.assertEqual(self.h.calls("run"), [])
 
-    def test_plugin_cache_and_data_restore_to_xdg_dirs(self) -> None:
+    def test_host_service_json_never_staged(self) -> None:
+        (self.h.home / ".config" / "opencode" / "service.json").write_text(
+            '{"password": "host-service-secret"}\n', encoding="utf-8"
+        )
+        (self.h.home / ".config" / "opencode" / "opencode.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        self.h.set_behavior(execute_bootstrap=True)
+        payload, is_error = self.call_task()
+        self.assertFalse(is_error)
+        self.assertEqual(payload["status"], "success")
+        home = self.h.bin / "bootstrap-home"
+        self.assertFalse(
+            (home / ".config" / "opencode" / "service.json").exists()
+        )
+        self.assertTrue(
+            (home / ".config" / "opencode" / "opencode.json").exists()
+        )
+
+    def test_plugin_cache_restores_and_data_is_not_copied(self) -> None:
         cache = self.h.home / ".cache" / "opencode" / "plugins"
         cache.mkdir(parents=True)
         (cache / "plugin.js").write_text("plugin\n", encoding="utf-8")
@@ -691,8 +726,8 @@ class ProfileTests(BridgeTestCase):
 
         home = self.h.bin / "bootstrap-home"
         self.assertTrue((home / ".cache" / "opencode" / "plugins" / "plugin.js").is_file())
-        self.assertTrue(
-            (home / ".local" / "share" / "opencode" / "storage" / "state.json").is_file()
+        self.assertFalse(
+            (home / ".local" / "share" / "opencode" / "storage" / "state.json").exists()
         )
         self.assertFalse((home / ".local" / "share" / "opencode" / "plugins").exists())
         self.assertFalse((home / ".local" / "share" / "plugins").exists())
@@ -978,15 +1013,18 @@ class EndToEndTests(unittest.TestCase):
                     "task": "Append the word sandboxed to keep.txt",
                     "model": self.model,
                     "timeout_seconds": 600,
-                    "resource_profile": "light",
+                    "resource_profile": "coding",
                 },
             },
             timeout=900,
         )
         result = response["result"]
         payload = json.loads(result["content"][0]["text"])
-        self.assertIn(payload["status"], {"success", "failed"})
+        self.assertEqual(payload["status"], "success", payload.get("log_tail"))
         self.assertIsNotNone(payload["run_id"])
+        after_run = (self.project / "keep.txt").read_text(encoding="utf-8")
+        self.assertNotEqual(after_run, "before\n")
+        self.assertIn("sandboxed", after_run)
 
         log = subprocess.run(
             ["agentbox", "log", "--project", str(self.project), "--tail"],

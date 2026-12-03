@@ -33,6 +33,12 @@ except ImportError:  # pragma: no cover - Python 3.11+ is required in WSL
 VERSION = "1.0.0"
 PROTOCOL_VERSION = "2024-11-05"
 
+# OpenCode's background service binds a port recorded in service.json. A
+# fresh sandbox HOME has no service.json, so the bootstrap sets a concrete
+# port before importing auth. prepare_profile never copies the host
+# service.json into a staged profile.
+SERVICE_PORT = 49488
+
 STATE_DIR = Path(
     os.environ.get(
         "AGENTBOX_MCP_STATE_DIR", str(Path.home() / ".local" / "state" / "agentbox-mcp")
@@ -51,8 +57,14 @@ CONFIG_FILES = (
 PROFILE_DIRS = ("agents", "skills", "oh-my-opencode-slim", "commands", "plugins")
 
 RESOURCE_PROFILES = {
+    # agentbox measures this budget as the summed VmSize of every descendant,
+    # not resident memory. OpenCode's CLI, service and plugin workers each
+    # reserve multi-GiB V8 address space, so the spec's starting values
+    # (4/8/16 GiB) tripped the limit before the task completed. Measured on
+    # WSL2 + OpenCode 2.4.3: 16 GiB and 32 GiB hit the limit, 48 GiB completed
+    # a file edit. light remains for trivial tasks; heavy keeps headroom.
     "light": {
-        "memory": 4 * 1024 ** 3,
+        "memory": 24 * 1024 ** 3,
         "cpu": 300,
         "process": 128,
         "file_size": 256 * 1024 ** 2,
@@ -61,7 +73,7 @@ RESOURCE_PROFILES = {
         "max_processes_spawned": 256,
     },
     "coding": {
-        "memory": 8 * 1024 ** 3,
+        "memory": 48 * 1024 ** 3,
         "cpu": 1800,
         "process": 256,
         "file_size": 512 * 1024 ** 2,
@@ -70,7 +82,7 @@ RESOURCE_PROFILES = {
         "max_processes_spawned": 512,
     },
     "heavy": {
-        "memory": 16 * 1024 ** 3,
+        "memory": 64 * 1024 ** 3,
         "cpu": 3600,
         "process": 512,
         "file_size": 1024 ** 3,
@@ -446,15 +458,13 @@ def prepare_profile(opencode: str, task: str, run_name: str) -> Path:
             item = source / name
             if item.is_file() and not item.is_symlink():
                 shutil.copy2(str(item), str(config_dst / name))
+        # The host service.json pins the host background service's port and
+        # password; it must never reach the sandboxed child. The bootstrap
+        # sets the Run's own port, so it is excluded here.
         for name in PROFILE_DIRS:
             item = source / name
             if item.is_dir() and not item.is_symlink():
                 _copy_tree(item, config_dst / name)
-
-    data_dst = profile / "data"
-    cache_src = Path.home() / ".local" / "share" / "opencode"
-    if cache_src.is_dir() and not cache_src.is_symlink():
-        _copy_tree(cache_src, data_dst)
 
     plugins_dst = profile / "cache"
     plugins_src = Path.home() / ".cache" / "opencode"
@@ -491,8 +501,9 @@ def build_bootstrap(profile: Path, opencode: str, model: str, agent: str | None)
         "set -eu",
         'mkdir -p "$HOME/.config/opencode"',
         "if [ -d " + p + "/config ]; then cp -a " + p + "/config/. \"$HOME/.config/opencode/\"; fi",
-        "if [ -d " + p + "/data ]; then mkdir -p \"$HOME/.local/share/opencode\"; cp -a " + p + "/data/. \"$HOME/.local/share/opencode/\"; fi",
         "if [ -d " + p + "/cache ]; then mkdir -p \"$HOME/.cache/opencode\"; cp -a " + p + "/cache/. \"$HOME/.cache/opencode/\"; fi",
+        "rm -f \"$HOME/.config/opencode/service.json\"",
+        "opencode service set port " + shlex.quote(str(SERVICE_PORT)),
         oc + " auth import < " + p + "/auth.json",
         oc + " run --model " + model_q
         + (" --agent " + shlex.quote(agent) if agent else "")
@@ -665,7 +676,8 @@ def run_task(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as stderr_file:
                 process = subprocess.Popen(
-                    command, stdout=subprocess.PIPE, stderr=stderr_file,
+                    command, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=stderr_file,
                     text=True, errors="replace",
                 )
                 assert process.stdout is not None

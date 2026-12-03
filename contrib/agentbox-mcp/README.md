@@ -79,9 +79,17 @@ when the child agent failed, because the bridge successfully reported it.
 
 | Profile | Memory (RLIMIT_AS/process) | CPU-s | Processes | File | Output | Files changed | Spawned |
 |---|---|---|---|---|---|---|---|
-| `light` | 4 GiB | 300 | 128 | 256 MiB | 25 MiB | 200 | 256 |
-| `coding` | 8 GiB | 1800 | 256 | 512 MiB | 50 MiB | 500 | 512 |
-| `heavy` | 16 GiB | 3600 | 512 | 1 GiB | 100 MiB | 1000 | 1024 |
+| `light` | 24 GiB | 300 | 128 | 256 MiB | 25 MiB | 200 | 256 |
+| `coding` | 48 GiB | 1800 | 256 | 512 MiB | 50 MiB | 500 | 512 |
+| `heavy` | 64 GiB | 3600 | 512 | 1 GiB | 100 MiB | 1000 | 1024 |
+
+agentbox also sums the virtual size of every descendant and stops at 90% of
+that budget. OpenCode reserves multi-GiB V8 address space per process, so the
+spec's 4/8/16 GiB starting points were unusable. Measured on WSL2 with
+OpenCode 2.4.3: 16 GiB and 32 GiB hit the limit on a real file edit; 48 GiB
+completed it. `light` remains for trivial tasks; `heavy` keeps headroom for
+language servers. The numbers are measured starting points, not
+resident-memory estimates.
 
 These are per-process or budget values, not a total memory cap; agentbox does
 not apply a cgroup memory limit in v1. Measure against a real Run and adjust
@@ -93,16 +101,18 @@ and a per-project file lock; a second task returns `busy` immediately.
 The bridge copies a bounded surface into the Run's ephemeral HOME: OpenCode
 config files, `agents/`, `skills/`, the omo-slim prompt folder, optional
 `commands/`/`plugins/`, and the OpenCode plugin cache. It does not copy the
-whole home directory or LSP caches. Config writes made during a Run do not
+whole home directory, the live `~/.local/share/opencode` database or session
+history, or LSP caches. Config writes made during a Run do not
 persist; only Project folder writes survive. Symlinks that escape the profile
 are skipped.
 
 Auth comes from `opencode auth export`, is written mode 0600 into the per-run
 profile, imported inside the sandbox, and deleted afterwards. Nothing in the
-result or logs contains the export. Run id is discovered from
-`agentbox log --project <p> --tail` Snapshot metadata; when the newest Snapshot
-does not match this Run's time window the bridge reports `null` rather than a
-wrong id.
+result or logs contains the export. The Run's stdin is `/dev/null`: the MCP
+stdio pipe never reaches the child, and the task is read from a 0600 file. Run
+id is discovered from `agentbox log --project <p> --tail` Snapshot metadata;
+when the newest Snapshot does not match this Run's time window the bridge
+reports `null` rather than a wrong id.
 
 **Security trade-off:** full-profile auth import puts the real provider key
 inside the Run. `--net proxy` restricts destinations but does not keep that key
