@@ -123,13 +123,12 @@ fn wait_for_mount(pid: u32, timeout: Duration) -> bool {
 }
 
 /// The mountpoint name contains the agentbox PID, so a test can identify its
-/// own view without being confused by stale or concurrent views. The view lives
-/// under the Run's data directory, not `/tmp`, because bubblewrap replaces
-/// `/tmp` with a private tmpfs.
+/// own view without being confused by stale or concurrent views. The filtered
+/// view is mounted inside the Run's own mount namespace (see ADR 0020), so it
+/// is read from that process's mount table, not the test's host table.
 fn view_mount_for(pid: u32) -> Option<String> {
     let needle = format!("/agentbox-view-{pid}-");
-    let contents = std::fs::read_to_string("/proc/self/mountinfo")
-        .expect("/proc/self/mountinfo must be readable");
+    let contents = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?;
     contents.lines().find_map(|line| {
         line.split_whitespace()
             .find(|part| part.contains(&needle))
@@ -137,8 +136,49 @@ fn view_mount_for(pid: u32) -> Option<String> {
     })
 }
 
+/// Whether the test's own (host) mount table exposes the view for `pid`.
+///
+/// Issue #19 was caused by one Run's view being visible in the shared host mount
+/// table while another Run's bubblewrap recursively remounted `/`, so this must
+/// stay false while the private namespace is in use.
+fn view_in_host_mounts(pid: u32) -> bool {
+    let needle = format!("/agentbox-view-{pid}-");
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(contents) => contents.lines().any(|line| line.contains(&needle)),
+        Err(_) => false,
+    }
+}
+
+/// Whether the Run for `pid` is in a different mount namespace than the test
+/// process. When unprivileged user namespaces are unavailable, the Run falls
+/// back to the host namespace and the privacy assertion cannot hold.
+fn has_private_namespace(pid: u32) -> bool {
+    match (
+        std::fs::read_link(format!("/proc/{pid}/ns/mnt")),
+        std::fs::read_link("/proc/self/ns/mnt"),
+    ) {
+        (Ok(run), Ok(host)) => run != host,
+        _ => false,
+    }
+}
+
+/// The view directory left under `home` by the Run whose process id is `pid`.
+fn view_dir_for(home: &std::path::Path, pid: u32) -> Option<std::path::PathBuf> {
+    let prefix = format!("agentbox-view-{pid}-");
+    let views = home.join(".local/share/agentbox/views");
+    std::fs::read_dir(views)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+}
+
 #[test]
-fn killing_agentbox_unmounts_the_filtered_project_view() {
+fn filtered_view_is_private_to_the_run() {
     let fixture = Fixture::new();
 
     let mut child = fixture
@@ -152,18 +192,64 @@ fn killing_agentbox_unmounts_the_filtered_project_view() {
         .expect("spawn agentbox");
     let pid = child.id();
 
-    let mounted = wait_for_mount(pid, Duration::from_secs(10));
     assert!(
-        mounted,
+        wait_for_mount(pid, Duration::from_secs(10)),
+        "the filtered view for pid {pid} must be mounted inside its namespace while the run is alive"
+    );
+    if has_private_namespace(pid) {
+        assert!(
+            !view_in_host_mounts(pid),
+            "the filtered view for pid {pid} must not appear in the host mount table"
+        );
+    } else {
+        eprintln!(
+            "note: unprivileged user namespaces unavailable; the Run used the host mount namespace"
+        );
+    }
+
+    child.kill().expect("kill agentbox with SIGKILL");
+    let _ = child.wait();
+}
+
+#[test]
+fn killing_agentbox_leaves_no_view_behind() {
+    let fixture = Fixture::new();
+
+    let mut child = fixture
+        .agentbox()
+        .args(["run", "--project"])
+        .arg(&fixture.project)
+        .args(["--", "/bin/sleep", "30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentbox");
+    let pid = child.id();
+
+    assert!(
+        wait_for_mount(pid, Duration::from_secs(10)),
         "the filtered view for pid {pid} must be mounted while the run is alive"
     );
+    let view_dir = view_dir_for(&fixture.home, pid).expect("the view directory must exist");
     child.kill().expect("kill agentbox with SIGKILL");
     let _ = child.wait();
 
+    // A killed Run must never expose its view through the host mount table.
     assert!(
-        poll_until(|| view_mount_for(pid).is_none()),
-        "a SIGKILLed agentbox must unmount its own view; current: {:?}",
-        view_mount_for(pid)
+        !view_in_host_mounts(pid),
+        "a SIGKILLed agentbox must not expose its view in the host mount table"
+    );
+    // The next Run sweeps the empty directory the killed Run left behind.
+    let output = fixture.run(&[], &["/bin/true"]);
+    assert!(
+        output.status.success(),
+        "the sweep Run must succeed: {}",
+        common::stderr(&output)
+    );
+    assert!(
+        poll_until(|| !view_dir.exists()),
+        "the next Run must sweep the stale view directory {}",
+        view_dir.display()
     );
 }
 

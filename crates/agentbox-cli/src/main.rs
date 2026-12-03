@@ -7,6 +7,7 @@ mod forwarder;
 mod fuse_view;
 mod journal;
 mod learn;
+mod namespace;
 mod process_tree;
 mod run_state;
 mod setup;
@@ -125,11 +126,51 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() {
+impl Command {
+    /// Whether this command mounts a filtered project view, and so must run in
+    /// a private user and mount namespace (see [`namespace`]).
+    fn mounts_filtered_view(&self) -> bool {
+        matches!(
+            self,
+            Command::Run { .. } | Command::Tui { .. } | Command::Supervise { .. }
+        )
+    }
+}
+
+fn main() {
     let cli = Cli::parse();
-    let code = match cli.command {
-        Command::Run { flags, command } => run(flags, command).await,
+
+    // `unshare(CLONE_NEWUSER)` fails with EINVAL in a multithreaded process, so
+    // the private namespace must be created before any thread exists. The Tokio
+    // runtime spawns workers, so it is built inside `dispatch`, after this.
+    if cli.command.mounts_filtered_view() {
+        if let Err(err) = namespace::private_namespace() {
+            // The namespace is a robustness layer, not a security boundary:
+            // without it the filtered view is shared through the host mount
+            // namespace and concurrent Runs can still disturb each other's
+            // view (issue #19). Keep working rather than failing the Run.
+            eprintln!(
+                "agentbox: warning: cannot create a private mount namespace ({err}); \
+                 concurrent Runs on this host may disturb each other's filtered view"
+            );
+        }
+    }
+
+    std::process::exit(dispatch(cli.command));
+}
+
+/// Run a parsed command, building a Tokio runtime only for the asynchronous
+/// frontends.
+fn dispatch(command: Command) -> i32 {
+    match command {
+        Command::Run { flags, command } => block_on(run(flags, command)),
+        Command::Tui { flags, command } => block_on(tui::run(flags, command)),
+        Command::Attach { project, run } => block_on(tui::attach(project, run)),
+        Command::Supervise {
+            run_id,
+            flags,
+            command,
+        } => block_on(supervisor::run(run_id, flags, command)),
         Command::Log {
             project,
             tail,
@@ -138,25 +179,30 @@ async fn main() {
         Command::Undo { project, snapshot } => undo::run(project, snapshot),
         Command::Apply { project, overlay } => apply::run(project, overlay),
         Command::Diff { project, overlay } => diff::run(project, overlay),
-        Command::Tui { flags, command } => tui::run(flags, command).await,
         Command::Doctor => doctor(),
         Command::Learn { project } => learn::run(project),
         Command::Stop { project, run } => stop::run(project, run),
-        Command::Attach { project, run } => tui::attach(project, run).await,
         Command::Daemon { flags, command } => daemon::run(flags, command),
-        Command::Supervise {
-            run_id,
-            flags,
-            command,
-        } => supervisor::run(run_id, flags, command).await,
         Command::Watchdog { mountpoint } => setup::watchdog(mountpoint),
         Command::Forwarder {
             socket,
             port,
             command,
         } => forwarder::run(&socket, port, &command),
-    };
-    std::process::exit(code);
+    }
+}
+
+fn block_on<F: std::future::Future<Output = i32>>(future: F) -> i32 {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(future),
+        Err(err) => {
+            eprintln!("agentbox: cannot start the async runtime: {err}");
+            125
+        }
+    }
 }
 
 async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
@@ -364,6 +410,13 @@ fn doctor() -> i32 {
         .map(|contents| contents.to_lowercase().contains("microsoft"))
         .unwrap_or(false);
     println!("wsl: {}", if wsl { "detected" } else { "not detected" });
+
+    match namespace::available() {
+        Ok(()) => println!("private mount namespace: available (each Run mounts its filtered view in its own namespace)"),
+        Err(reason) => println!(
+            "private mount namespace: unavailable ({reason}); Runs fall back to the host mount namespace"
+        ),
+    }
 
     let _ = std::io::stdout().flush();
 
