@@ -328,6 +328,7 @@ pub fn prepare(
         if let Some(parent) = mountpoint.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("cannot create the filtered view root: {err}"))?;
+            sweep_stale_views(parent);
         }
         std::fs::create_dir(&mountpoint)
             .map_err(|err| format!("cannot create filtered project view: {err}"))?;
@@ -451,6 +452,34 @@ fn watchdog_pre_exec() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Remove view directories left behind by a Run that was killed before its
+/// cleanup ran.
+///
+/// The name carries the owning agentbox PID. A directory is only removed when
+/// that PID is gone: a live Run's directory is left alone, and on the
+/// host-namespace fallback path `remove_dir` fails harmlessly while the stale
+/// path is still a mountpoint there because only the dead Run's namespace held
+/// the FUSE mount.
+fn sweep_stale_views(views_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(views_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("agentbox-view-"))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
 fn mountpoint_is_mounted(mountpoint: &Path) -> bool {
     let Ok(contents) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return true;
@@ -482,13 +511,7 @@ pub fn watchdog(mountpoint: PathBuf) -> i32 {
         libc::sigwait(&set, &mut signal);
     }
     for _ in 0..100 {
-        let _ = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg(&mountpoint)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        unmount_view(&mountpoint);
         if !mountpoint_is_mounted(&mountpoint) {
             break;
         }
@@ -496,6 +519,31 @@ pub fn watchdog(mountpoint: PathBuf) -> i32 {
     }
     let _ = std::fs::remove_dir(&mountpoint);
     0
+}
+
+/// Unmount the filtered view, preferring a direct lazy unmount inside the Run's
+/// private mount namespace and falling back to the setuid `fusermount3` helper
+/// on the host-namespace path.
+fn unmount_view(mountpoint: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Inside the private user namespace the watchdog holds CAP_SYS_ADMIN, so
+    // `umount2` succeeds without the setuid helper; outside it the call is
+    // denied and `fusermount3` is required.
+    if let Ok(path) = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()) {
+        // SAFETY: `path` is a valid NUL-terminated string and MNT_DETACH is a
+        // valid flag; umount2 only changes the calling process's mount table.
+        if unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) } == 0 {
+            return;
+        }
+    }
+    let _ = std::process::Command::new("fusermount3")
+        .arg("-u")
+        .arg(mountpoint)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 #[cfg(test)]

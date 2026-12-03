@@ -65,8 +65,9 @@ a recent kernel, `bubblewrap`, a FUSE mount helper and a Rust toolchain.
 |---|---|---|
 | Linux 5.13 or newer | Landlock filesystem rules | `uname -r` |
 | [`bubblewrap`][bwrap] | mount, PID, IPC, UTS and network namespaces | `bwrap --version` |
-| `/dev/fuse` and `fusermount3` | the filtered view that hides `.env*` files | `ls -l /dev/fuse`, `fusermount3 --version` |
-| Unprivileged user namespaces | creating those namespaces without root | `unshare --user --map-root-user true` |
+| `/dev/fuse` | the filtered view that hides `.env*` files | `ls -l /dev/fuse` |
+| Unprivileged user namespaces | mounting the filtered view in a private per-Run mount namespace (ADR 0020) | `unshare --user --map-root-user true` |
+| `fusermount3` | fallback mount helper when unprivileged user namespaces are unavailable | `fusermount3 --version` |
 | Rust, stable toolchain | building from source | `cargo --version` |
 
 WSL2 on Ubuntu 24.04 is the development target. Windows-native runs are out of
@@ -134,7 +135,8 @@ gate in CI or in a container entrypoint.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `bubblewrap (bwrap binary not found, ...)` and exit 125 | `bwrap` is not installed | install `bubblewrap` |
-| A Run refuses to start, mentioning the filtered project view | no `/dev/fuse` or no `fusermount3` | install `fuse3`, check `ls -l /dev/fuse` |
+| A Run refuses to start, mentioning the filtered project view | no `/dev/fuse` (and no `fusermount3` fallback) | install `fuse3`, check `ls -l /dev/fuse` |
+| A Run warns it cannot create a private mount namespace | unprivileged user namespaces are restricted | run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (and `kernel.unprivileged_userns_clone=1` on Debian); the Run still works, in the shared host namespace |
 | Namespace creation fails immediately | unprivileged user namespaces are restricted | Debian: `sudo sysctl -w kernel.unprivileged_userns_clone=1`; Ubuntu 24.04: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` |
 | `agentbox: not enforced: hard process limit: ...` | no delegated cgroup v2 subtree here | run inside a systemd user session; otherwise the process count is observed instead of capped |
 | `bwrap: ... remount ...: Invalid argument` on Ubuntu 26.04 | bubblewrap 0.11 cannot re-flag the FUSE bind ([issue #17](https://github.com/hamzahraihan/agentbox/issues/17)) | run on 24.04 until it is fixed |
@@ -465,11 +467,19 @@ seconds, 100 MiB per file. The runner cuts total output at 10 MiB and stops the
 Run when the files-changed or process budget is exceeded. Each hit emits a
 `limit_hit` event and exits 123.
 
-**The filtered view.** It needs `/dev/fuse` and `fusermount3` and uses `fuser`'s
-pure-Rust ABI, not libfuse. agentbox unmounts it when the Run ends, and a
-detached watchdog unmounts it if agentbox is killed with `SIGKILL`. Opting out
-with `--allow-dotenv` or `--allow-mnt` (or the matching config keys) is always
-reported on stderr.
+**The filtered view.** It needs `/dev/fuse` and uses `fuser`'s pure-Rust ABI,
+not libfuse. A `run` or `tui` process enters a private user and mount
+namespace first, maps the caller's uid and gid onto themselves, and mounts
+the view directly with `CAP_SYS_ADMIN` in that namespace (see
+[ADR 0020](docs/adr/0020-per-run-mount-namespace.md)); `fusermount3` is only
+the fallback when unprivileged user namespaces are unavailable. The private
+mount namespace means concurrent Runs on a host whose `/` is a shared mount
+cannot see or disturb each other's views. agentbox unmounts the view when the
+Run ends, and a detached watchdog does the same if agentbox is killed with
+`SIGKILL`; the next Run then sweeps the empty directory a killed Run left
+behind. `agentbox doctor` reports whether the namespace can be created. Opting
+out with `--allow-dotenv` or `--allow-mnt` (or the matching config keys) is
+always reported on stderr.
 
 ## Credential proxy
 
