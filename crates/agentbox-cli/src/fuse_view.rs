@@ -30,6 +30,79 @@ use tokio::sync::mpsc;
 
 const TTL: Duration = Duration::ZERO;
 
+/// How long a filtered-view mount may block before the Run fails closed.
+///
+/// A healthy FUSE mount completes in milliseconds. A mount that has not
+/// returned by this bound is treated as stalled so preparation reports an
+/// error and the CLI exits 125 instead of hanging forever (issue #16).
+pub(crate) const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Host-process override for [`MOUNT_TIMEOUT`], used by integration tests that
+/// must observe the timeout without waiting 30 seconds.
+const TEST_TIMEOUT_ENV: &str = "AGENTBOX_TEST_MOUNT_TIMEOUT_MS";
+
+/// Host-process hook that delays the mount before it starts, used by
+/// integration tests to simulate a stalled mount deterministically.
+const TEST_STALL_ENV: &str = "AGENTBOX_TEST_STALL_MOUNT_MS";
+
+/// Run `mount` on a helper thread and fail if it has not returned in time.
+///
+/// `spawn_mount2` blocks inside the mount syscall (or `fusermount3`) until the
+/// mount is established or fails; without this bound a stall there would keep
+/// the Run in preparation forever. On timeout the helper thread is left to
+/// finish on its own, but the caller reports an error and exits, which tears
+/// the process down.
+fn bounded_mount<T, F>(timeout: Duration, mount: F) -> std::io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(mount());
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "the filtered project view did not mount within {}s",
+                timeout.as_secs_f64()
+            ),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "the filtered project view mount thread exited without a result",
+        )),
+    }
+}
+
+/// The mount bound, honouring the integration-test override.
+fn mount_timeout() -> Duration {
+    std::env::var(TEST_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(MOUNT_TIMEOUT)
+}
+
+/// Delay the mount when the integration-test stall hook is set.
+fn apply_test_stall() {
+    if let Ok(value) = std::env::var(TEST_STALL_ENV) {
+        if let Ok(millis) = value.parse::<u64>() {
+            std::thread::sleep(Duration::from_millis(millis));
+        }
+    }
+}
+
+/// Build the mount configuration shared by both entry points.
+fn mount_config() -> Config {
+    let mut config = Config::default();
+    config
+        .mount_options
+        .push(MountOption::FSName("agentbox".into()));
+    config
+}
+
 /// Mount a filtered passthrough view of `root` at `mountpoint`.
 ///
 /// The returned [`fuser::BackgroundSession`] is owned by the caller. Dropping
@@ -44,11 +117,13 @@ const TTL: Duration = Duration::ZERO;
 /// (for example, a missing `/dev/fuse`, an invalid mountpoint, or a kernel
 /// that does not support the negotiated ABI).
 pub fn mount(root: &Path, mountpoint: &Path) -> Result<fuser::BackgroundSession, std::io::Error> {
-    let mut config = Config::default();
-    config
-        .mount_options
-        .push(MountOption::FSName("agentbox".into()));
-    spawn_mount2(FilterFs::new(root.to_path_buf())?, mountpoint, &config)
+    let filesystem = FilterFs::new(root.to_path_buf())?;
+    let mountpoint = mountpoint.to_path_buf();
+    let config = mount_config();
+    bounded_mount(mount_timeout(), move || {
+        apply_test_stall();
+        spawn_mount2(filesystem, &mountpoint, &config)
+    })
 }
 
 /// Mount the filtered view and report hidden-path denials to *sender*.
@@ -57,15 +132,13 @@ pub fn mount_with_events(
     mountpoint: &Path,
     sender: mpsc::UnboundedSender<Event>,
 ) -> Result<fuser::BackgroundSession, std::io::Error> {
-    let mut config = Config::default();
-    config
-        .mount_options
-        .push(MountOption::FSName("agentbox".into()));
-    spawn_mount2(
-        FilterFs::with_events(root.to_path_buf(), Some(sender))?,
-        mountpoint,
-        &config,
-    )
+    let filesystem = FilterFs::with_events(root.to_path_buf(), Some(sender))?;
+    let mountpoint = mountpoint.to_path_buf();
+    let config = mount_config();
+    bounded_mount(mount_timeout(), move || {
+        apply_test_stall();
+        spawn_mount2(filesystem, &mountpoint, &config)
+    })
 }
 
 fn hidden(name: &OsStr) -> bool {
@@ -734,5 +807,27 @@ mod tests {
         assert_eq!(kind, "hidden .env* path");
         assert_eq!(policy_change, "allow_dotenv");
         assert!(rx.try_recv().is_err(), "the same path must not repeat");
+    }
+
+    #[test]
+    fn a_stalled_mount_is_bounded() {
+        let started = std::time::Instant::now();
+        let error = bounded_mount(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok::<(), std::io::Error>(())
+        })
+        .expect_err("a mount that never returns must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the bound must fire long before the mount returns"
+        );
+    }
+
+    #[test]
+    fn a_mount_that_returns_is_passed_through() {
+        let value = bounded_mount(Duration::from_secs(5), || Ok::<u32, std::io::Error>(7))
+            .expect("a mount that returns must succeed");
+        assert_eq!(value, 7);
     }
 }
