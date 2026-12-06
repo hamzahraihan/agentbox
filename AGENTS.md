@@ -37,6 +37,11 @@ Two frontends share one core:
 - Secret leakage through environment variables, including `/proc/*/environ`
   reads of the host process that starts a bubblewrap-only Run
   (`crates/agentbox-cli/tests/escape_fs.rs`).
+- Dangerous syscalls that escape the filesystem view or tamper with the host:
+  `ptrace`, cross-process memory reads, kernel-module and kexec loading, `bpf`,
+  mounts, reboot and keyring calls. A denylist installed by the Landlock helper
+  returns `EPERM`; `--no-seccomp` is an explicit, logged opt-out
+  (`crates/agentbox-cli/tests/seccomp.rs`).
 - Reading host credential directories (`.ssh`, `.aws`, `.gnupg` and
   `.config/gh`) through the read-only root mount
   (`crates/agentbox-cli/tests/escape_secret.rs`).
@@ -185,6 +190,9 @@ cargo run -p agentbox-cli -- doctor
 9. **Unsafe code:** every `unsafe` block needs a `// SAFETY:` comment.
    Code in `pre_exec` may only use async-signal-safe operations.
 10. **Logs:** never write secret values. Redact environment values.
+11. **Syscall filter:** the Landlock helper installs the seccomp denylist
+    before `exec` by default. Disabling it must be asked for explicitly and
+    reported on stderr, like every other policy opt-out.
 
 ## 9. Testing rules
 

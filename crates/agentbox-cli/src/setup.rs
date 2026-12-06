@@ -35,6 +35,9 @@ pub struct RunFlags {
     pub allow_dotenv: bool,
     #[arg(long)]
     pub allow_mnt: bool,
+    /// Disable the seccomp denylist; dangerous syscalls stay callable.
+    #[arg(long)]
+    pub no_seccomp: bool,
     #[arg(long)]
     pub overlay: bool,
     #[arg(long, value_name = "BYTES")]
@@ -146,6 +149,7 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         best_effort,
         allow_dotenv: flags.allow_dotenv.then_some(true),
         allow_mnt: flags.allow_mnt.then_some(true),
+        seccomp: flags.no_seccomp.then_some(false),
         memory_limit: flags.memory_limit,
         cpu_limit: flags.cpu_limit,
         process_limit: flags.process_limit,
@@ -175,6 +179,14 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         enforced.unenforced.push(
             "hard memory limit: no delegated cgroup v2 memory controller; RLIMIT_AS still caps each process and the runner observes the total"
                 .to_string(),
+        );
+    }
+    // The seccomp denylist is installed by the Landlock helper just before
+    // `exec`. A plan without that layer has no seam after bubblewrap's own
+    // setup, where the namespace and mount syscalls are still legal.
+    if settings.seccomp && !enforced.layers.contains(&BackendKind::Landlock) {
+        enforced.unenforced.push(
+            "seccomp denylist: no Landlock helper layer to install it before exec".to_string(),
         );
     }
     if matches!(settings.network, NetworkMode::Install | NetworkMode::Proxy)
@@ -592,6 +604,14 @@ mod tests {
         })
     }
 
+    fn bubblewrap_probe(_kind: BackendKind, _best_effort: bool) -> Result<RunPlan, String> {
+        Ok(RunPlan {
+            layers: vec![BackendKind::Bubblewrap],
+            unenforced: vec!["landlock: not enforced".to_string()],
+            statuses: Vec::new(),
+        })
+    }
+
     struct Fixture {
         base: PathBuf,
         config: PathBuf,
@@ -720,5 +740,38 @@ mod tests {
             .collect();
         assert_eq!(layers, vec!["landlock"]);
         assert_eq!(resolved.snapshot.backend.as_deref(), Some("landlock"));
+    }
+
+    #[test]
+    fn resolve_reports_the_seccomp_denylist_when_no_helper_layer_runs() {
+        let fixture = Fixture::new();
+        let resolved = resolve_run(&fixture.flags(), bubblewrap_probe).unwrap();
+
+        assert!(resolved.policy.seccomp);
+        assert!(
+            resolved.plan.unenforced.iter().any(|notice| notice
+                == "seccomp denylist: no Landlock helper layer to install it before exec"),
+            "{:?}",
+            resolved.plan.unenforced
+        );
+    }
+
+    #[test]
+    fn resolve_announces_the_seccomp_opt_out() {
+        let fixture = Fixture::new();
+        let mut flags = fixture.flags();
+        flags.no_seccomp = true;
+        let resolved = resolve_run(&flags, strict_probe).unwrap();
+
+        assert!(!resolved.policy.seccomp);
+        assert!(resolved
+            .notices
+            .iter()
+            .any(|notice| notice == "policy opt-out: seccomp denylist is disabled"));
+        assert!(!resolved
+            .plan
+            .unenforced
+            .iter()
+            .any(|notice| notice.starts_with("seccomp denylist:")));
     }
 }

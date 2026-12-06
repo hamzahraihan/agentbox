@@ -192,7 +192,7 @@ the Run ends.
 flowchart TD
     note["before the spawn<br/>setrlimit(memory, CPU, file size)<br/>join the cgroup at pids.max / memory.max"] -.-> A
     A["agentbox (host)<br/>resolves the Policy, takes the snapshot"] --> B["bubblewrap<br/>PID 1 in new PID, IPC, UTS and network namespaces<br/>--ro-bind / / · --bind &lt;project&gt; · --tmpfs /tmp<br/>--die-with-parent"]
-    B --> C["agentbox-landlock<br/>applies the Landlock ruleset to itself,<br/>then drops all capabilities"]
+    B --> C["agentbox-landlock<br/>drops all capabilities,<br/>applies the Landlock ruleset to itself,<br/>installs the seccomp denylist"]
     C --> D["your command<br/>scrubbed environment · inherited rlimits"]
 ```
 
@@ -202,7 +202,7 @@ Each layer covers a gap the others cannot, which is why the default backend is
 | Layer | Enforces | Cannot enforce |
 |---|---|---|
 | bubblewrap | namespaces, the mount map, network isolation, `--die-with-parent` | per-path rights inside a mount, which mounts can only express as a whole directory |
-| Landlock | per-path read and write rules, then no capabilities | network, namespaces |
+| Landlock | per-path read and write rules and the seccomp denylist, with no capabilities | network, namespaces |
 | runner | rlimits, the output cap, budgets, the per-Run process and memory cgroup, the timeout, snapshots | anything the kernel does not expose |
 
 ### The life of a Run
@@ -321,6 +321,7 @@ agentbox log --project ~/app --violations
 | `--config <path>` | `~/.config/agentbox/config.toml` | Policy file to load; a named missing file is a setup error |
 | `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged |
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
+| `--no-seccomp` | off | Disable the seccomp denylist; dangerous syscalls such as `ptrace` stay callable, and the opt-out is logged |
 | `--memory-limit <bytes>` | 2 GiB | Hard cgroup `memory.max` for the whole Run when the host delegates a memory subtree, plus per-process RLIMIT_AS; an OOM is reported as a memory limit |
 | `--cpu-limit <seconds>` | 60 | CPU seconds, separate from wall time (RLIMIT_CPU) |
 | `--process-limit <count>` | 64 | Concurrent sandbox processes: a hard cgroup `pids.max` when the host delegates one, otherwise observed by the runner |
@@ -352,6 +353,19 @@ subtree the Run keeps RLIMIT_AS and the observed budget, and prints
 
 The CPU limit stays on RLIMIT_CPU: a cgroup v2 `cpu.max` is a
 bandwidth throttle (quota per period), not a total-CPU budget.
+
+The seccomp denylist is on by default. The Landlock helper installs a classic
+BPF filter immediately before `exec`, after Landlock reports that it is fully
+enforced. The filter returns `EPERM` for a fixed set of dangerous syscalls:
+`ptrace` and cross-process memory reads, kernel-module and kexec loading,
+`bpf`, `perf_event_open`, mounts, reboot and swap, hostname and clock changes,
+and keyring calls. Everything else is allowed, so arbitrary toolchains keep
+working; a call from a foreign ABI is killed because its syscall numbers would
+not match the filter. The helper is the single seam for both backends, so a
+bubblewrap-only plan prints
+`agentbox: not enforced: seccomp denylist: no Landlock helper layer to install it before exec`.
+`--no-seccomp` (or `seccomp = false`) disables the filter and is reported as a
+Policy opt-out.
 
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
 stderr, so a Run can be piped like any other command.
@@ -417,6 +431,7 @@ backend = "strict"
 best_effort = false
 allow_dotenv = false
 allow_mnt = false
+seccomp = true
 memory_limit = 2147483648
 cpu_limit = 60
 process_limit = 64
@@ -471,12 +486,12 @@ Inherited API keys are not passed through.
 
 **Layers.** A strict Run applies bubblewrap outside and Landlock inside: the
 `agentbox-landlock` helper restricts filesystem rights to read-only system paths
-plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`, then
-`exec`s the command. A Landlock-only Run applies the same mount protections
-through the helper's private user, mount and PID namespaces and drops all
-capabilities so the command cannot unmount them; it gets neither a writable
-`/tmp` nor a network namespace. `doctor` and the Run notices report what is
-missing.
+plus writes in the project, the sandbox `HOME`, `/tmp` and `/dev/null`, drops
+all capabilities, installs the seccomp denylist, then `exec`s the command. A
+Landlock-only Run applies the same mount protections through the helper's
+private user, mount and PID namespaces and drops all capabilities so the command
+cannot unmount them; it gets neither a writable `/tmp` nor a network namespace.
+`doctor` and the Run notices report what is missing.
 
 **Limits.** Applied to the child before `exec`: 2 GiB of virtual memory, 60 CPU
 seconds, 100 MiB per file. The runner cuts total output at 10 MiB and stops the
@@ -778,6 +793,8 @@ The tests drive the built binary against throwaway directories with a fake
   cgroup `pids.max` cap and `tests/hard_memory_cap.rs` for the cgroup
   `memory.max` cap (both skip, with a printed reason, on hosts that delegate no
   cgroup v2 subtree).
+- Syscall filtering: `tests/seccomp.rs` proves `ptrace` fails with `EPERM`
+  inside the default Run and succeeds again with `--no-seccomp`.
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
 - TUI and one-Run opt-in: `tests/allow_once.rs`, `tests/tui_prepare.rs` and
   `tests/allow_once_pty.rs` (the committed PTY test).
@@ -864,6 +881,7 @@ thresholds. The raw measurement record is kept outside the repository at
 | `policy.rs` | the Policy, protected paths, hard-link refusal, the WSL guard |
 | `backend.rs` | layer planning, and the bubblewrap and Landlock argv builders |
 | `runner.rs` | spawning, the event pump, the budget poll, teardown |
+| `seccomp.rs` | the classic-BPF denylist the Landlock helper installs before `exec` |
 | `cgroup.rs` | the per-Run `pids.max` and `memory.max` cgroup |
 | `limits.rs` | the rlimits applied in `pre_exec` |
 | `snapshot.rs` | full-tree capture, retention and restore |
@@ -877,7 +895,8 @@ The decisions behind the code are recorded in `docs/adr/`:
 
 - Isolation: [0001](docs/adr/0001-process-level-isolation.md),
   [0002](docs/adr/0002-layered-backends-fail-closed.md),
-  [0007](docs/adr/0007-rlimits-for-v1-limits.md)
+  [0007](docs/adr/0007-rlimits-for-v1-limits.md),
+  [0022](docs/adr/0022-seccomp-denylist.md)
 - Policy: [0003](docs/adr/0003-policy-outside-project.md),
   [0011](docs/adr/0011-policy-layer-precedence.md)
 - Snapshots and overlays: [0004](docs/adr/0004-automatic-full-tree-snapshots.md),
@@ -916,7 +935,7 @@ versions added the Policy file, protected paths, the WSL `/mnt` guard, snapshots
 and undo, the credential proxy, agent presets and stack templates, daemon Runs
 with `attach` and `stop`, Learning mode and the hostile test suite; v0.2.0 added
 the TUI preparation screen and the hard cgroup process cap; unreleased work adds
-the hard cgroup memory cap.
+the hard cgroup memory cap and the seccomp denylist.
 
 Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
 

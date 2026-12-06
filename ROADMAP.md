@@ -121,7 +121,9 @@ These are the parts that translate to a lightweight design.
 
 ## P3: Stretch goals
 
-- seccomp filter to block dangerous syscalls.
+- seccomp denylist (done): the Landlock helper installs a classic-BPF filter
+  before `exec`; dangerous syscalls fail with `EPERM`, and `--no-seccomp` opts
+  out explicitly.
 - cgroups v2 hard CPU budget (memory is done via `memory.max`, the process cap
   via `pids.max`; CPU stays on RLIMIT_CPU because `cpu.max` is a bandwidth
   throttle, not a total-CPU budget).

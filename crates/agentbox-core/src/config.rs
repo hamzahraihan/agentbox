@@ -95,6 +95,8 @@ pub struct Settings {
     pub allow_dotenv: bool,
     /// Whether `/mnt` stays visible under WSL.
     pub allow_mnt: bool,
+    /// Whether the Landlock helper installs a seccomp denylist before `exec`.
+    pub seccomp: bool,
     /// Read-only system paths added by the selected agent preset or stack
     /// template.
     pub read_paths: Vec<String>,
@@ -129,6 +131,7 @@ struct ConfigFile {
     best_effort: Option<bool>,
     allow_dotenv: Option<bool>,
     allow_mnt: Option<bool>,
+    seccomp: Option<bool>,
     memory_limit: Option<u64>,
     cpu_limit: Option<u64>,
     process_limit: Option<u64>,
@@ -169,6 +172,8 @@ pub struct CliOverrides {
     pub allow_dotenv: Option<bool>,
     /// Whether `--allow-mnt` was given.
     pub allow_mnt: Option<bool>,
+    /// Whether `--no-seccomp` was given.
+    pub seccomp: Option<bool>,
     /// Value of `--memory-limit`, when present.
     pub memory_limit: Option<u64>,
     /// Value of `--cpu-limit`, when present.
@@ -307,6 +312,7 @@ pub fn resolve(
         .or(file.allow_dotenv)
         .unwrap_or(false);
     let allow_mnt = overrides.allow_mnt.or(file.allow_mnt).unwrap_or(false);
+    let seccomp = overrides.seccomp.or(file.seccomp).unwrap_or(true);
 
     let hosts = proxy.allow.clone();
     let mut notices = Vec::new();
@@ -334,6 +340,9 @@ pub fn resolve(
     if allow_mnt {
         notices.push("policy opt-out: /mnt is visible".to_string());
     }
+    if !seccomp {
+        notices.push("policy opt-out: seccomp denylist is disabled".to_string());
+    }
     for (name, value) in [
         ("wall timeout", timeout.map(|d| d.as_secs())),
         ("memory limit", memory_limit),
@@ -360,6 +369,7 @@ pub fn resolve(
             best_effort,
             allow_dotenv,
             allow_mnt,
+            seccomp,
             memory_limit,
             cpu_limit,
             process_limit,

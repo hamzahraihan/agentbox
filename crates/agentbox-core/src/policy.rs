@@ -148,6 +148,8 @@ pub struct Policy {
     pub view_is_fuse: bool,
     /// Whether `/mnt` must be hidden from the child under WSL.
     pub hide_mnt: bool,
+    /// Whether the Landlock helper installs a seccomp denylist before `exec`.
+    pub seccomp: bool,
     /// Canonicalized system paths added read-only by presets or stacks.
     pub read_paths: Vec<PathBuf>,
     /// Effective proxy allowlist from presets, stacks and config.
@@ -278,6 +280,7 @@ impl Policy {
             project_view: None,
             view_is_fuse: false,
             hide_mnt,
+            seccomp: settings.seccomp,
             read_paths,
             hosts: settings.hosts.clone(),
             memory_limit: settings.memory_limit,

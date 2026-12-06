@@ -12,7 +12,8 @@ enforces.
   and `mv` tricks, reading `~/.ssh` and other secrets, writing outside the
   project, fork bomb, infinite loop, memory bomb, huge file writes,
   `/proc/*/environ` reads, network access with net off, orphaned background
-  processes, writes to protected paths, and writes to `/mnt/*` under WSL.
+  processes, writes to protected paths, writes to `/mnt/*` under WSL, and a
+  denied syscall (`ptrace`) that succeeds again with `--no-seccomp`.
 - Positive tests prove normal work still functions: `git`, `python`,
   `cargo build` inside the project.
 - Run tests against every backend that supports the feature.

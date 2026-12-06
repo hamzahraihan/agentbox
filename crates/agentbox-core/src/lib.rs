@@ -21,6 +21,7 @@ pub mod policy;
 pub mod presets;
 pub mod registry_proxy;
 pub mod runner;
+pub mod seccomp;
 pub mod snapshot;
 pub mod suggestions;
 
