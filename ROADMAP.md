@@ -122,8 +122,9 @@ These are the parts that translate to a lightweight design.
 ## P3: Stretch goals
 
 - seccomp filter to block dangerous syscalls.
-- cgroups v2 hard caps for memory and CPU (the process cap via `pids.max` is
-  done; memory stays on RLIMIT_AS and CPU on RLIMIT_CPU).
+- cgroups v2 hard CPU budget (memory is done via `memory.max`, the process cap
+  via `pids.max`; CPU stays on RLIMIT_CPU because `cpu.max` is a bandwidth
+  throttle, not a total-CPU budget).
 - Windows-native backend (Job Objects + AppContainer) behind the same
   `Backend` trait.
 - Optional "paranoid mode" with a microVM backend (needs KVM, so test whether

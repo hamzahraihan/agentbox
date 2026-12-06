@@ -119,7 +119,7 @@ pub async fn run(
         None
     };
 
-    let (mut child, _cgroup) = spawn_layered(policy, command, plan)?;
+    let (mut child, cgroup) = spawn_layered(policy, command, plan)?;
     let child_pid = child.id();
 
     emit(
@@ -171,6 +171,16 @@ pub async fn run(
     drain(readers).await;
 
     let waited = waited?;
+    // A memory OOM can only be attributed after the child is reaped: the
+    // kernel records the kill in `memory.events`, and the fresh cgroup starts
+    // at zero. Check before the budget state so a kernel-capped Run is reported
+    // as a memory limit even if the observer also saw the growth.
+    let oom_killed = cgroup
+        .as_ref()
+        .is_some_and(|cgroup| cgroup.memory_oom_kills() > 0);
+    if oom_killed {
+        return Ok(report_limit(&events, "memory limit"));
+    }
     if let Some(kind) = state.take() {
         return Ok(report_limit(&events, &kind));
     }
@@ -296,14 +306,28 @@ fn spawn_layered(
     }
 
     let rlimits = Rlimits::from_policy(policy);
-    // A hard process cap needs a delegated cgroup v2 subtree. Without one the
-    // observed budget in `spawn_budget` remains the only guard, and the CLI
-    // reports the cap as unenforced.
-    let cgroup = match policy.process_limit {
-        Some(max) => cgroup::create(max)
-            .map_err(|err| tracing::debug!(error = %err, "cgroup process cap unavailable"))
-            .ok(),
-        None => None,
+    // Hard process and memory caps need a delegated cgroup v2 subtree. Without
+    // one the observed budgets in `spawn_budget` remain the only guards, and
+    // the CLI reports the caps as unenforced. A memory write can still fail on
+    // a parent that delegates only pids; the RLIMIT_AS applied below and the
+    // observed memory budget then remain, and the warning below names the gap.
+    let cgroup = if policy.process_limit.is_some() || policy.memory_limit.is_some() {
+        match cgroup::create(policy.process_limit, policy.memory_limit) {
+            Ok(cgroup) => {
+                if policy.memory_limit.is_some() && !cgroup.memory_limited() {
+                    tracing::warn!(
+                        "cgroup memory cap unavailable; RLIMIT_AS and the observed memory budget still apply"
+                    );
+                }
+                Some(cgroup)
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "cgroup hard caps unavailable");
+                None
+            }
+        }
+    } else {
+        None
     };
     let procs = cgroup.as_ref().map(Cgroup::procs_fd);
     let has_bwrap = plan.layers.contains(&BackendKind::Bubblewrap);
