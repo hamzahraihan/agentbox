@@ -140,6 +140,7 @@ gate in CI or in a container entrypoint.
 | A Run warns it cannot create a private mount namespace | unprivileged user namespaces are restricted | run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (and `kernel.unprivileged_userns_clone=1` on Debian); the Run still works, in the shared host namespace |
 | Namespace creation fails immediately | unprivileged user namespaces are restricted | Debian: `sudo sysctl -w kernel.unprivileged_userns_clone=1`; Ubuntu 24.04: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` |
 | `agentbox: not enforced: hard process limit: ...` | no delegated cgroup v2 subtree here | run inside a systemd user session; otherwise the process count is observed instead of capped |
+| `agentbox: not enforced: hard memory limit: ...` | no delegated cgroup v2 `memory` subtree here | run inside a systemd user session; otherwise RLIMIT_AS and the observed budget still apply |
 | `bwrap: ... remount ...: Invalid argument` on Ubuntu 26.04 | bubblewrap 0.11 cannot re-flag the FUSE bind ([issue #17](https://github.com/hamzahraihan/agentbox/issues/17)) | run on 24.04 until it is fixed |
 | `landlock (agentbox-landlock helper binary not found, ...)` and exit 125 | `agentbox-landlock` is not next to `agentbox` | reinstall both binaries together |
 
@@ -189,7 +190,7 @@ the Run ends.
 
 ```mermaid
 flowchart TD
-    note["before the spawn<br/>setrlimit(memory, CPU, file size)<br/>join the cgroup at pids.max"] -.-> A
+    note["before the spawn<br/>setrlimit(memory, CPU, file size)<br/>join the cgroup at pids.max / memory.max"] -.-> A
     A["agentbox (host)<br/>resolves the Policy, takes the snapshot"] --> B["bubblewrap<br/>PID 1 in new PID, IPC, UTS and network namespaces<br/>--ro-bind / / · --bind &lt;project&gt; · --tmpfs /tmp<br/>--die-with-parent"]
     B --> C["agentbox-landlock<br/>applies the Landlock ruleset to itself,<br/>then drops all capabilities"]
     C --> D["your command<br/>scrubbed environment · inherited rlimits"]
@@ -202,7 +203,7 @@ Each layer covers a gap the others cannot, which is why the default backend is
 |---|---|---|
 | bubblewrap | namespaces, the mount map, network isolation, `--die-with-parent` | per-path rights inside a mount, which mounts can only express as a whole directory |
 | Landlock | per-path read and write rules, then no capabilities | network, namespaces |
-| runner | rlimits, the output cap, budgets, the process cgroup, the timeout, snapshots | anything the kernel does not expose |
+| runner | rlimits, the output cap, budgets, the per-Run process and memory cgroup, the timeout, snapshots | anything the kernel does not expose |
 
 ### The life of a Run
 
@@ -320,7 +321,7 @@ agentbox log --project ~/app --violations
 | `--config <path>` | `~/.config/agentbox/config.toml` | Policy file to load; a named missing file is a setup error |
 | `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged |
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
-| `--memory-limit <bytes>` | 2 GiB | Virtual-memory cap (RLIMIT_AS) |
+| `--memory-limit <bytes>` | 2 GiB | Hard cgroup `memory.max` for the whole Run when the host delegates a memory subtree, plus per-process RLIMIT_AS; an OOM is reported as a memory limit |
 | `--cpu-limit <seconds>` | 60 | CPU seconds, separate from wall time (RLIMIT_CPU) |
 | `--process-limit <count>` | 64 | Concurrent sandbox processes: a hard cgroup `pids.max` when the host delegates one, otherwise observed by the runner |
 | `--file-size-limit <bytes>` | 100 MiB | Per-file cap (RLIMIT_FSIZE) |
@@ -338,6 +339,19 @@ one (a plain WSL shell outside the user manager, most CI runners) fall back to
 the observed count and print `agentbox: not enforced: hard process limit: ...`.
 RLIMIT_NPROC is deliberately not used, because it is per user account and would
 cap unrelated runs.
+
+The memory limit is enforced twice. RLIMIT_AS caps each process's virtual
+memory, and the same value becomes the per-Run cgroup `memory.max` when the host
+delegates a memory subtree, so the aggregate use of every process in the Run is
+bounded. The cgroup also sets `memory.oom.group=1` so the kernel kills the whole
+Run together, and `memory.swap.max=0` where available so swap cannot dodge the
+cap. An OOM kill is read from `memory.events` and reported as
+`agentbox: limit hit: memory limit` (exit 123). Without a delegated memory
+subtree the Run keeps RLIMIT_AS and the observed budget, and prints
+`agentbox: not enforced: hard memory limit: ...`.
+
+The CPU limit stays on RLIMIT_CPU: a cgroup v2 `cpu.max` is a
+bandwidth throttle (quota per period), not a total-CPU budget.
 
 Child stdout goes to stdout; child stderr and agentbox's own messages go to
 stderr, so a Run can be piped like any other command.
@@ -760,9 +774,10 @@ The tests drive the built binary against throwaway directories with a fake
   same loopback route.
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
-- Limits and budgets: `tests/limits.rs`, and `tests/hard_process_cap.rs` for
-  the cgroup `pids.max` cap (it skips, with a printed reason, on hosts that
-  delegate no cgroup v2 subtree).
+- Limits and budgets: `tests/limits.rs`, `tests/hard_process_cap.rs` for the
+  cgroup `pids.max` cap and `tests/hard_memory_cap.rs` for the cgroup
+  `memory.max` cap (both skip, with a printed reason, on hosts that delegate no
+  cgroup v2 subtree).
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
 - TUI and one-Run opt-in: `tests/allow_once.rs`, `tests/tui_prepare.rs` and
   `tests/allow_once_pty.rs` (the committed PTY test).
@@ -849,7 +864,7 @@ thresholds. The raw measurement record is kept outside the repository at
 | `policy.rs` | the Policy, protected paths, hard-link refusal, the WSL guard |
 | `backend.rs` | layer planning, and the bubblewrap and Landlock argv builders |
 | `runner.rs` | spawning, the event pump, the budget poll, teardown |
-| `cgroup.rs` | the per-Run `pids.max` cgroup |
+| `cgroup.rs` | the per-Run `pids.max` and `memory.max` cgroup |
 | `limits.rs` | the rlimits applied in `pre_exec` |
 | `snapshot.rs` | full-tree capture, retention and restore |
 | `overlay.rs`, `presets.rs`, `config.rs`, `events.rs`, `registry_proxy.rs` | overlays, presets and stacks, Policy parsing, the event enum, the install-mode proxy |
@@ -900,7 +915,8 @@ What shipped in each version is on the
 versions added the Policy file, protected paths, the WSL `/mnt` guard, snapshots
 and undo, the credential proxy, agent presets and stack templates, daemon Runs
 with `attach` and `stop`, Learning mode and the hostile test suite; v0.2.0 added
-the TUI preparation screen and the hard cgroup process cap.
+the TUI preparation screen and the hard cgroup process cap; unreleased work adds
+the hard cgroup memory cap.
 
 Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
 

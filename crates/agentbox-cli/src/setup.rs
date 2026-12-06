@@ -163,9 +163,17 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
     // The runner places each Run in a cgroup with `pids.max` when the host
     // delegates a subtree. Otherwise only the observed budget applies, which a
     // fork bomb can outrun, so say so like any other missing layer.
-    if settings.process_limit.is_some() && agentbox_core::cgroup::delegated_parent().is_none() {
+    if settings.process_limit.is_some() && !agentbox_core::cgroup::supports(true, false) {
         enforced.unenforced.push(
             "hard process limit: no delegated cgroup v2 subtree; the runner observes the process count instead"
+                .to_string(),
+        );
+    }
+    if settings.memory_limit.is_some()
+        && !agentbox_core::cgroup::supports(settings.process_limit.is_some(), true)
+    {
+        enforced.unenforced.push(
+            "hard memory limit: no delegated cgroup v2 memory controller; RLIMIT_AS still caps each process and the runner observes the total"
                 .to_string(),
         );
     }
