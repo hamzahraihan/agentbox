@@ -492,6 +492,9 @@ pub fn landlock_argv(
         args.extend(vec!["--rw".into(), "/tmp".into()]);
     }
     args.extend(vec!["--rw".into(), "/dev/null".into()]);
+    if policy.seccomp {
+        args.push("--seccomp".into());
+    }
     for path in &policy.protected {
         args.push("--ro".into());
         args.push(path.as_os_str().to_owned());

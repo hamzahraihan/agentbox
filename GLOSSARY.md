@@ -32,6 +32,13 @@ _Avoid_: denial, breach
 A resource threshold reached during a run.
 _Avoid_: quota exceeded, cap hit
 
+**Syscall denylist**:
+The seccomp filter the Landlock helper installs immediately before `exec`.
+It allows every syscall except a fixed set that only host-level tools need
+(`ptrace`, module loading, `bpf`, mounts, reboot and the keyring), which fail
+with `EPERM`. `--no-seccomp` disables it and is reported as a Policy opt-out.
+_Avoid_: seccomp profile, syscall allowlist
+
 **Snapshot**:
 The saved project-folder state that undo restores.
 _Avoid_: checkpoint, backup

@@ -50,6 +50,9 @@ struct Cli {
     /// Start time of the tree root, used to avoid signalling a reused PID.
     #[arg(long, hide = true)]
     kill_starttime: Option<u64>,
+    /// Install the seccomp denylist after the Landlock ruleset, before exec.
+    #[arg(long, hide = true)]
+    seccomp: bool,
     #[arg(last = true)]
     command: Vec<String>,
 }
@@ -108,6 +111,12 @@ fn run(cli: &Cli) -> i32 {
             "landlock ruleset is not fully enforced ({:?}); refusing to run",
             status.ruleset
         ));
+    }
+
+    if cli.seccomp {
+        if let Err(err) = agentbox_core::seccomp::install() {
+            return fail(&format!("cannot install the seccomp denylist: {err}"));
+        }
     }
 
     exec(cli)
