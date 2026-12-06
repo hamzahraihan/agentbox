@@ -219,8 +219,9 @@ flowchart LR
 ```
 
 Preparation is bounded: if a stage does not finish within 300 seconds the Run is
-abandoned with exit 125 and the stage that hung. In the TUI each stage is drawn
-as it happens.
+abandoned with exit 125 and the stage that hung. The filtered-view mount has its
+own 30-second bound, so a stalled `fusermount3` fails the Run instead of hanging
+it. In the TUI each stage is drawn as it happens.
 
 ### Where agentbox keeps its data
 
