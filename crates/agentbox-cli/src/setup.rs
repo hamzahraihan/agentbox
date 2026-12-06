@@ -70,6 +70,7 @@ pub struct PreparedRun {
     /// full-screen frontend can render them without scribbling over its panes.
     pub notices: Vec<String>,
     view: Option<(fuser::BackgroundSession, PathBuf)>,
+    watchdog: Option<std::process::Child>,
 }
 
 impl Drop for PreparedRun {
@@ -81,6 +82,17 @@ impl Drop for PreparedRun {
             if let Err(err) = std::fs::remove_dir(&mountpoint) {
                 eprintln!("agentbox: cannot remove filtered project view: {err}");
             }
+        }
+        // The watchdog blocks SIGTERM (its parent-death signal) and unmounts a
+        // view the Run never got to clean up. Signal it here rather than
+        // dropping the handle, so a Run that finishes normally reaps it instead
+        // of leaving a zombie (issue #16). SIGTERM, not SIGKILL, lets it run
+        // that fallback when the ordinary unmount above fails. The child handle
+        // keeps the PID from being reused, which is the identity check
+        // `signal_tree` expects.
+        if let Some(mut child) = self.watchdog.take() {
+            crate::process_tree::signal_tree(child.id(), libc::SIGTERM);
+            let _ = child.wait();
         }
     }
 }
@@ -317,6 +329,7 @@ pub fn prepare(
     }
 
     let mut view = None;
+    let mut watchdog = None;
     if hide_dotenv {
         report_stage(&mut progress, PrepareStage::View);
         let nanos = std::time::SystemTime::now()
@@ -332,7 +345,7 @@ pub fn prepare(
         }
         std::fs::create_dir(&mountpoint)
             .map_err(|err| format!("cannot create filtered project view: {err}"))?;
-        let mut watchdog = spawn_watchdog(&mountpoint).map_err(|err| {
+        let mut child = spawn_watchdog(&mountpoint).map_err(|err| {
             let _ = std::fs::remove_dir(&mountpoint);
             format!("cannot start filtered view watchdog: {err}")
         })?;
@@ -345,10 +358,11 @@ pub fn prepare(
                 policy.project_view = Some(mountpoint.clone());
                 policy.view_is_fuse = true;
                 view = Some((session, mountpoint));
+                watchdog = Some(child);
             }
             Err(err) => {
-                let _ = watchdog.kill();
-                let _ = watchdog.wait();
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = std::fs::remove_dir(&mountpoint);
                 return Err(format!("cannot mount filtered project view: {err}"));
             }
@@ -361,6 +375,7 @@ pub fn prepare(
         snapshot,
         notices,
         view,
+        watchdog,
     })
 }
 /// Map a Run outcome to the CLI exit code.
