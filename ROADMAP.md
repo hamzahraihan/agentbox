@@ -111,6 +111,7 @@ These are the parts that translate to a lightweight design.
 | Diff review (`agentbox diff`) (done) | Summarizes files changed during a run and flags edits to protected or suspicious files | S |
 | Budget guards (done in #5) | Auto-stop on wall time, output volume, number of files changed, or processes spawned. Useful for looping free models | S |
 | Install mode (done in #9) | Network allowed only to package registries (npm, PyPI, crates.io) for dependency installs, enforced by a minimal registry proxy | M |
+| MCP bridge (done in #18) | Contrib stdio server, `contrib/agentbox-mcp`, so a host agent can delegate a task to a full-profile OpenCode inside a Run while it stays planning-only | M |
 | Learning mode (done in #14) | Read-only suggestions from observable events and bundled Preset/Stack data; no silent-denial inference | M |
 | Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
 | Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
@@ -123,8 +124,6 @@ These are the parts that translate to a lightweight design.
 - seccomp filter to block dangerous syscalls.
 - cgroups v2 hard caps for memory and CPU (the process cap via `pids.max` is
   done; memory stays on RLIMIT_AS and CPU on RLIMIT_CPU).
-- MCP tool server so agents call `run_command` and file tools that always go
-  through the sandbox.
 - Windows-native backend (Job Objects + AppContainer) behind the same
   `Backend` trait.
 - Optional "paranoid mode" with a microVM backend (needs KVM, so test whether
@@ -146,4 +145,4 @@ These are the parts that translate to a lightweight design.
 | M3 | Hostile test suite, benchmarks, first release (done in #15) |
 | M4 | Network modes done; credential proxy (#10) done |
 | M5 | Apply (done), presets and templates (done in #8) |
-| M6 | Diff review, budget guards, TUI, daemon/attach/stop (#13), learning mode (#14) |
+| M6 | Diff review, budget guards, TUI, daemon/attach/stop (#13), learning mode (#14), MCP bridge (#18) |
