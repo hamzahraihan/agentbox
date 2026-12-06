@@ -27,6 +27,7 @@ stated in this file is exercised by a hostile test in
 - [Overlay and apply](#overlay-and-apply)
 - [Daemon Runs, attach and stop](#daemon-runs-attach-and-stop)
 - [Presets and stack templates](#presets-and-stack-templates)
+- [Delegating from a host agent](#delegating-from-a-host-agent)
 - [JSON events](#json-events)
 - [Violation log](#violation-log)
 - [Learning mode](#learning-mode)
@@ -654,6 +655,27 @@ allow = ["api.example.com"] # replaces preset and stack hosts in --net proxy
 
 This is process-level isolation, not a microVM; see the
 [threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+
+## Delegating from a host agent
+
+`contrib/agentbox-mcp/` is a stdio MCP bridge that lets a host OpenCode keep the
+planning conversation while a `sandboxed` specialist runs a task inside a Run.
+The bridge copies the WSL OpenCode + omo-slim profile into the sandbox-local
+`HOME`, imports the WSL auth for the Run, and starts
+`agentbox run --agent opencode --net proxy --json` in the project folder. It
+exposes `sandbox_task` and `sandbox_undo`; a task that arrives while another Run
+is active returns `busy` instead of overlapping it.
+
+The bridge is a contrib Python tool: it is not part of the Rust workspace and
+adds no Cargo dependency. Prerequisites, install steps, the host-config contract
+and the tool schema are in
+[`contrib/agentbox-mcp/README.md`](contrib/agentbox-mcp/README.md); its tests run
+in the `mcp-bridge` CI job.
+
+Full-profile mode has a deliberate trade-off: importing the WSL auth puts the
+real provider key inside the Run. `--net proxy` still restricts destinations to
+the allowlist, but it does not keep that key host-only; use scoped keys. See the
+[threat model](AGENTS.md#3-threat-model).
 
 ## JSON events
 
