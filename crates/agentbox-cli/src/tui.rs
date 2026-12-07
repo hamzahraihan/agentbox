@@ -341,11 +341,15 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                     }
                                 };
                             app.runs.extend(resolved.notices.iter().cloned());
+                            // The TUI owns the screen, so prepare must collect
+                            // its notices for the Runs pane instead of
+                            // printing them over the alternate screen.
+                            let mut quiet = |_stage: setup::PrepareStage| {};
                             match setup::prepare(
                                 resolved,
                                 restart_command.clone(),
                                 Some(next_tx.clone()),
-                                None,
+                                Some(&mut quiet),
                             ) {
                                 Ok(mut next) => {
                                     app.runs.extend(std::mem::take(&mut next.notices));
