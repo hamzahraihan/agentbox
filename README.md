@@ -752,6 +752,10 @@ real provider key inside the Run. `--net proxy` still restricts destinations to
 the allowlist, but it does not keep that key host-only; use scoped keys. See the
 [threat model](AGENTS.md#3-threat-model).
 
+The interface a host tool can rely on -- the JSON event schema, exit codes,
+platform rules and credential handling -- is documented in
+[docs/integrations.md](docs/integrations.md).
+
 ## JSON events
 
 Every line on stdout is one object with a `version` field. Version 1 is
