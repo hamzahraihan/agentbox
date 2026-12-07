@@ -149,7 +149,12 @@ pub async fn run(
     }
 
     let killer = spawn_killer(child_pid, state.clone());
-    let budget = spawn_budget(&state, policy, child_pid);
+    let budget = spawn_budget(
+        &state,
+        policy,
+        child_pid,
+        cgroup.as_ref().map(|cgroup| cgroup.path().to_path_buf()),
+    );
 
     let waited: Result<Option<std::process::ExitStatus>, CoreError> = match policy.timeout {
         Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
@@ -211,10 +216,12 @@ fn spawn_budget(
     state: &Arc<MonitorState>,
     policy: &Policy,
     pid: Option<u32>,
+    cgroup: Option<PathBuf>,
 ) -> Option<JoinHandle<()>> {
     if policy.max_files_changed.is_none()
         && policy.max_processes_spawned.is_none()
         && policy.memory_limit.is_none()
+        && policy.cpu_limit.is_none()
     {
         return None;
     }
@@ -223,6 +230,7 @@ fn spawn_budget(
     let files_budget = policy.max_files_changed;
     let processes_budget = policy.max_processes_spawned;
     let memory_limit = policy.memory_limit;
+    let cpu_limit = policy.cpu_limit;
     Some(tokio::spawn(async move {
         let snapshot = FileSnapshot::capture(&project);
         let mut tick = tokio::time::interval(BUDGET_POLL);
@@ -255,6 +263,18 @@ fn spawn_budget(
             if let Some(max) = files_budget {
                 if snapshot.changed_count(&project) as u64 > max {
                     state.trigger("files changed budget");
+                    break;
+                }
+            }
+            // The cgroup charges every sandbox process, so this is the CPU
+            // time of the whole Run. RLIMIT_CPU still caps each process; this
+            // budget stops a tree that stays under it in aggregate. `cpu.stat`
+            // is absent when the host delegates no cpu controller.
+            if let (Some(max), Some(path)) = (cpu_limit, cgroup.as_deref()) {
+                let over = cgroup::cpu_usage_usec(path)
+                    .is_some_and(|used| used > max.saturating_mul(1_000_000));
+                if over {
+                    state.trigger("CPU limit");
                     break;
                 }
             }
@@ -311,12 +331,24 @@ fn spawn_layered(
     // the CLI reports the caps as unenforced. A memory write can still fail on
     // a parent that delegates only pids; the RLIMIT_AS applied below and the
     // observed memory budget then remain, and the warning below names the gap.
-    let cgroup = if policy.process_limit.is_some() || policy.memory_limit.is_some() {
-        match cgroup::create(policy.process_limit, policy.memory_limit) {
+    let cgroup = if policy.process_limit.is_some()
+        || policy.memory_limit.is_some()
+        || policy.cpu_limit.is_some()
+    {
+        match cgroup::create(
+            policy.process_limit,
+            policy.memory_limit,
+            policy.cpu_limit.is_some(),
+        ) {
             Ok(cgroup) => {
                 if policy.memory_limit.is_some() && !cgroup.memory_limited() {
                     tracing::warn!(
                         "cgroup memory cap unavailable; RLIMIT_AS and the observed memory budget still apply"
+                    );
+                }
+                if policy.cpu_limit.is_some() && cgroup.cpu_usage_usec().is_none() {
+                    tracing::debug!(
+                        "cgroup cpu accounting unavailable; RLIMIT_CPU still caps each process"
                     );
                 }
                 Some(cgroup)

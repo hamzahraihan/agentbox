@@ -14,6 +14,11 @@
 //! `memory.events` records the OOM so the runner can report a limit hit
 //! instead of an opaque signal death.
 //!
+//! `cpu.stat` gives the CPU time charged to the whole Run. The runner polls it
+//! against the CPU limit because `cpu.max` is a bandwidth throttle (quota per
+//! period), not a total-CPU budget; RLIMIT_CPU stays the per-process hard
+//! backstop.
+//!
 //! Placement happens in `pre_exec`, where the forked child writes `0` to
 //! `cgroup.procs` before it execs the isolation helper. The write is
 //! async-signal-safe and, because it happens before any descendant exists,
@@ -64,6 +69,16 @@ impl Cgroup {
         self.memory_limited
     }
 
+    /// Total CPU time charged to this cgroup and its descendants, in
+    /// microseconds.
+    ///
+    /// Reads `cpu.stat`, which exists when the parent delegates the `cpu`
+    /// controller. Because every sandbox process inherits the cgroup, this is
+    /// the Run-wide total that no per-process rlimit can see.
+    pub fn cpu_usage_usec(&self) -> Option<u64> {
+        cpu_usage_usec(&self.path)
+    }
+
     /// How many OOM kills the kernel recorded for this cgroup.
     ///
     /// Reads `memory.events`, which cgroup v2 provides whenever the memory
@@ -99,9 +114,25 @@ impl Drop for Cgroup {
     }
 }
 
+/// Read `usage_usec` from a cgroup's `cpu.stat`.
+///
+/// A missing file means the `cpu` controller is not delegated here, so the
+/// caller must keep the per-process RLIMIT_CPU and report the Run-wide budget
+/// as unenforced.
+pub fn cpu_usage_usec(path: &Path) -> Option<u64> {
+    let text = fs::read_to_string(path.join("cpu.stat")).ok()?;
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        if name != "usage_usec" {
+            return None;
+        }
+        value.trim().parse().ok()
+    })
+}
+
 /// The delegated cgroup v2 parent for the process cap, if this host has one.
 pub fn delegated_parent() -> Option<PathBuf> {
-    delegated_parent_for(true, false)
+    delegated_parent_for(true, false, false)
 }
 
 /// Whether a delegated parent can enforce the requested controllers.
@@ -109,8 +140,8 @@ pub fn delegated_parent() -> Option<PathBuf> {
 /// Callers use this before a Run to report a cap as unenforced. The runtime
 /// never relies on it alone: [`create`] retries the writes and records what
 /// actually landed.
-pub fn supports(process: bool, memory: bool) -> bool {
-    delegated_parent_for(process, memory).is_some()
+pub fn supports(process: bool, memory: bool, cpu: bool) -> bool {
+    delegated_parent_for(process, memory, cpu).is_some()
 }
 
 /// The nearest delegated cgroup v2 ancestor that can enforce the requested
@@ -121,10 +152,10 @@ pub fn supports(process: bool, memory: bool) -> bool {
 /// controller. It must also be an ancestor of this process: the kernel refuses
 /// a migration it cannot account for, so a sibling or unrelated delegated
 /// subtree would only fail later in `pre_exec`.
-pub fn delegated_parent_for(process: bool, memory: bool) -> Option<PathBuf> {
-    ancestors()
-        .into_iter()
-        .find(|path| is_usable(path, process, memory) && can_create(path, process, memory))
+pub fn delegated_parent_for(process: bool, memory: bool, cpu: bool) -> Option<PathBuf> {
+    ancestors().into_iter().find(|path| {
+        is_usable(path, process, memory, cpu) && can_create(path, process, memory, cpu)
+    })
 }
 
 /// Whether this user may really create a child here.
@@ -134,7 +165,7 @@ pub fn delegated_parent_for(process: bool, memory: bool) -> Option<PathBuf> {
 /// `mkdir` fails and the Run silently keeps only the observed budget. A trial
 /// creation is the only honest test, and it also covers a delegation that only
 /// grants read access.
-fn can_create(parent: &Path, process: bool, memory: bool) -> bool {
+fn can_create(parent: &Path, process: bool, memory: bool, cpu: bool) -> bool {
     let probe = parent.join(format!(
         "agentbox-probe-{}-{}",
         std::process::id(),
@@ -145,17 +176,24 @@ fn can_create(parent: &Path, process: bool, memory: bool) -> bool {
     }
     let process_ok = !process || fs::write(probe.join("pids.max"), "8").is_ok();
     let memory_ok = !memory || fs::write(probe.join("memory.max"), "1048576").is_ok();
+    // A delegated `cpu` controller gives the child a `cpu.stat`; reading it is
+    // all the Run-wide CPU budget needs.
+    let cpu_ok = !cpu || probe.join("cpu.stat").exists();
     let procs_ok = fs::OpenOptions::new()
         .write(true)
         .open(probe.join("cgroup.procs"))
         .is_ok();
     let _ = fs::remove_dir(&probe);
-    process_ok && memory_ok && procs_ok
+    process_ok && memory_ok && cpu_ok && procs_ok
 }
 
 /// This process's own cgroup and its ancestors, nearest first, without the
 /// hierarchy root, which always holds processes.
-fn ancestors() -> Vec<PathBuf> {
+///
+/// A Run's cgroup is a child of whichever ancestor [`create`] picked, so
+/// callers that must find it (the hard-cap tests) search this list instead of
+/// assuming one controller-specific parent.
+pub fn ancestors() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(own) = own_cgroup() {
         let mut path = own.as_path();
@@ -183,7 +221,7 @@ fn own_cgroup() -> Option<PathBuf> {
 }
 
 /// Whether *path* can host a child cgroup with the requested limits.
-fn is_usable(path: &Path, process: bool, memory: bool) -> bool {
+fn is_usable(path: &Path, process: bool, memory: bool, cpu: bool) -> bool {
     if fs::metadata(path)
         .map(|meta| !meta.is_dir())
         .unwrap_or(true)
@@ -198,6 +236,7 @@ fn is_usable(path: &Path, process: bool, memory: bool) -> bool {
         && (!process || (has_controller(&controllers, "pids") && has_controller(&subtree, "pids")))
         && (!memory
             || (has_controller(&controllers, "memory") && has_controller(&subtree, "memory")))
+        && (!cpu || (has_controller(&controllers, "cpu") && has_controller(&subtree, "cpu")))
 }
 
 /// Whether the space-separated controller list in *list* names *name*.
@@ -222,17 +261,26 @@ pub fn join(fd: RawFd) -> io::Result<()> {
 ///
 /// *process* becomes `pids.max`; *memory* becomes `memory.max` plus
 /// `memory.oom.group` and a zero swap allowance. Either may be `None` for a
-/// cap the Run did not request.
+/// cap the Run did not request. *cpu* asks for a parent that also delegates
+/// the `cpu` controller, so `cpu.stat` is readable for the Run-wide budget.
 ///
 /// A memory write that the parent does not delegate is not fatal: the Run
 /// keeps the process cap and the per-process RLIMIT_AS, and
 /// [`Cgroup::memory_limited`] reports that the aggregate cap is absent.
 /// Fails when no usable subtree exists at all; callers then keep the observed
 /// budgets and report the caps as unenforced.
-pub fn create(process: Option<u64>, memory: Option<u64>) -> io::Result<Cgroup> {
-    let memory_requested = memory.is_some();
-    let parent = delegated_parent_for(process.is_some(), memory_requested)
-        .or_else(|| process.is_some().then(delegated_parent).flatten())
+pub fn create(process: Option<u64>, memory: Option<u64>, cpu: bool) -> io::Result<Cgroup> {
+    let parent = delegated_parent_for(process.is_some(), memory.is_some(), cpu)
+        .or_else(|| {
+            // A parent without the cpu controller still enforces the other
+            // caps; losing them to gain CPU accounting would be worse.
+            cpu.then(|| delegated_parent_for(process.is_some(), memory.is_some(), false))
+                .flatten()
+        })
+        .or_else(|| {
+            cpu.then(|| delegated_parent_for(false, false, true))
+                .flatten()
+        })
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -339,7 +387,8 @@ mod tests {
         if parent().is_none() {
             return;
         }
-        let cgroup = create(Some(7), None).expect("a delegated parent must accept a child cgroup");
+        let cgroup =
+            create(Some(7), None, false).expect("a delegated parent must accept a child cgroup");
         let path = cgroup.path().to_path_buf();
         assert_eq!(
             fs::read_to_string(path.join("pids.max")).unwrap().trim(),
@@ -356,7 +405,7 @@ mod tests {
             return;
         }
         let cgroup =
-            create(Some(1234), None).expect("a delegated parent must accept a child cgroup");
+            create(Some(1234), None, false).expect("a delegated parent must accept a child cgroup");
         let path = cgroup.path().to_path_buf();
         assert_eq!(
             fs::read_to_string(path.join("pids.max")).unwrap().trim(),
@@ -369,8 +418,8 @@ mod tests {
         if parent().is_none() {
             return;
         }
-        let first = create(Some(4), None).expect("first cgroup");
-        let second = create(Some(4), None).expect("second cgroup");
+        let first = create(Some(4), None, false).expect("first cgroup");
+        let second = create(Some(4), None, false).expect("second cgroup");
         assert_ne!(first.path(), second.path());
     }
 
@@ -453,6 +502,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cgroup.memory_oom_kills(), 3);
+
+        drain_directory(&path);
+        drop(cgroup);
+    }
+
+    #[test]
+    fn cpu_usage_is_read_from_cpu_stat() {
+        let parent = fake_parent();
+        let cgroup = create_in(parent.path(), Some(4), None).expect("create a fake cgroup");
+        let path = cgroup.path().to_path_buf();
+        assert_eq!(
+            cgroup.cpu_usage_usec(),
+            None,
+            "a cgroup without a delegated cpu controller has no cpu.stat"
+        );
+        fs::write(
+            path.join("cpu.stat"),
+            "usage_usec 125000\nuser_usec 100000\nsystem_usec 25000\n",
+        )
+        .unwrap();
+        assert_eq!(cgroup.cpu_usage_usec(), Some(125_000));
+
+        drain_directory(&path);
+        drop(cgroup);
+    }
+
+    #[test]
+    fn missing_cpu_stat_reports_no_accounting() {
+        let parent = fake_parent();
+        let cgroup = create_in(parent.path(), Some(4), None).expect("create a fake cgroup");
+        let path = cgroup.path().to_path_buf();
+        assert_eq!(
+            cgroup.cpu_usage_usec(),
+            None,
+            "without a delegated cpu controller there is no Run-wide accounting"
+        );
 
         drain_directory(&path);
         drop(cgroup);

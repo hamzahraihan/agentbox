@@ -190,7 +190,7 @@ the Run ends.
 
 ```mermaid
 flowchart TD
-    note["before the spawn<br/>setrlimit(memory, CPU, file size)<br/>join the cgroup at pids.max / memory.max"] -.-> A
+    note["before the spawn<br/>setrlimit(memory, CPU, file size)<br/>join the cgroup for pids.max, memory.max and CPU accounting"] -.-> A
     A["agentbox (host)<br/>resolves the Policy, takes the snapshot"] --> B["bubblewrap<br/>PID 1 in new PID, IPC, UTS and network namespaces<br/>--ro-bind / / · --bind &lt;project&gt; · --tmpfs /tmp<br/>--die-with-parent"]
     B --> C["agentbox-landlock<br/>drops all capabilities,<br/>applies the Landlock ruleset to itself,<br/>installs the seccomp denylist"]
     C --> D["your command<br/>scrubbed environment · inherited rlimits"]
@@ -360,7 +360,7 @@ Failures that come from the host rather than the command are in
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
 | `--no-seccomp` | off | Disable the seccomp denylist; dangerous syscalls such as `ptrace` stay callable, and the opt-out is logged |
 | `--memory-limit <bytes>` | 2 GiB | Hard cgroup `memory.max` for the whole Run when the host delegates a memory subtree, plus per-process RLIMIT_AS; an OOM is reported as a memory limit |
-| `--cpu-limit <seconds>` | 60 | CPU seconds, separate from wall time (RLIMIT_CPU) |
+| `--cpu-limit <seconds>` | 60 | CPU seconds for the whole Run from the cgroup `cpu.stat` when the host delegates a cpu subtree, plus a per-process RLIMIT_CPU backstop |
 | `--process-limit <count>` | 64 | Concurrent sandbox processes: a hard cgroup `pids.max` when the host delegates one, otherwise observed by the runner |
 | `--file-size-limit <bytes>` | 100 MiB | Per-file cap (RLIMIT_FSIZE) |
 | `--output-size-limit <bytes>` | 10 MiB | Total stdout and stderr cap |
@@ -388,8 +388,14 @@ cap. An OOM kill is read from `memory.events` and reported as
 subtree the Run keeps RLIMIT_AS and the observed budget, and prints
 `agentbox: not enforced: hard memory limit: ...`.
 
-The CPU limit stays on RLIMIT_CPU: a cgroup v2 `cpu.max` is a
-bandwidth throttle (quota per period), not a total-CPU budget.
+The CPU limit has two guards. RLIMIT_CPU caps each process, and the same value
+is checked against the Run-wide `cpu.stat` of the per-Run cgroup when the host
+delegates the cpu controller, so a tree of processes that each stay under the
+per-process cap still stops at the total. `cpu.max` is not used: it is a
+bandwidth throttle (quota per period), not a total-CPU budget. A hit is reported
+as `agentbox: limit hit: CPU limit` (exit 123); without a delegated cpu
+controller the Run keeps RLIMIT_CPU and prints
+`agentbox: not enforced: Run-wide CPU budget: ...`.
 
 The seccomp denylist is on by default. The Landlock helper installs a classic
 BPF filter immediately before `exec`, after Landlock reports that it is fully
@@ -533,9 +539,10 @@ cannot unmount them; it gets neither a writable `/tmp` nor a network namespace.
 `doctor` and the Run notices report what is missing.
 
 **Limits.** Applied to the child before `exec`: 2 GiB of virtual memory, 60 CPU
-seconds, 100 MiB per file. The runner cuts total output at 10 MiB and stops the
-Run when the files-changed or process budget is exceeded. Each hit emits a
-`limit_hit` event and exits 123.
+seconds (per process, and as a Run-wide cgroup budget when the host delegates
+the cpu controller), 100 MiB per file. The runner cuts total output at 10 MiB
+and stops the Run when the files-changed or process budget is exceeded. Each
+hit emits a `limit_hit` event and exits 123.
 
 **The filtered view.** It needs `/dev/fuse` and uses `fuser`'s pure-Rust ABI,
 not libfuse. A `run` or `tui` process enters a private user and mount
@@ -829,9 +836,10 @@ The tests drive the built binary against throwaway directories with a fake
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
 - Limits and budgets: `tests/limits.rs`, `tests/hard_process_cap.rs` for the
-  cgroup `pids.max` cap and `tests/hard_memory_cap.rs` for the cgroup
-  `memory.max` cap (both skip, with a printed reason, on hosts that delegate no
-  cgroup v2 subtree).
+  cgroup `pids.max` cap, `tests/hard_memory_cap.rs` for the cgroup
+  `memory.max` cap and `tests/hard_cpu_cap.rs` for the Run-wide CPU budget
+  (all three skip, with a printed reason, on hosts that delegate no cgroup v2
+  subtree).
 - Syscall filtering: `tests/seccomp.rs` proves `ptrace` fails with `EPERM`
   inside the default Run and succeeds again with `--no-seccomp`.
 - Versioned events and the log surface: `tests/json.rs` and `tests/log.rs`.
@@ -921,7 +929,7 @@ thresholds. The raw measurement record is kept outside the repository at
 | `backend.rs` | layer planning, and the bubblewrap and Landlock argv builders |
 | `runner.rs` | spawning, the event pump, the budget poll, teardown |
 | `seccomp.rs` | the classic-BPF denylist the Landlock helper installs before `exec` |
-| `cgroup.rs` | the per-Run `pids.max` and `memory.max` cgroup |
+| `cgroup.rs` | the per-Run `pids.max`, `memory.max` and CPU-accounting cgroup |
 | `limits.rs` | the rlimits applied in `pre_exec` |
 | `snapshot.rs` | full-tree capture, retention and restore |
 | `overlay.rs`, `presets.rs`, `config.rs`, `events.rs`, `registry_proxy.rs` | overlays, presets and stacks, Policy parsing, the event enum, the install-mode proxy |
@@ -935,7 +943,8 @@ The decisions behind the code are recorded in `docs/adr/`:
 - Isolation: [0001](docs/adr/0001-process-level-isolation.md),
   [0002](docs/adr/0002-layered-backends-fail-closed.md),
   [0007](docs/adr/0007-rlimits-for-v1-limits.md),
-  [0022](docs/adr/0022-seccomp-denylist.md)
+  [0022](docs/adr/0022-seccomp-denylist.md),
+  [0023](docs/adr/0023-cgroup-cpu-budget.md)
 - Policy: [0003](docs/adr/0003-policy-outside-project.md),
   [0011](docs/adr/0011-policy-layer-precedence.md)
 - Snapshots and overlays: [0004](docs/adr/0004-automatic-full-tree-snapshots.md),
@@ -974,7 +983,7 @@ versions added the Policy file, protected paths, the WSL `/mnt` guard, snapshots
 and undo, the credential proxy, agent presets and stack templates, daemon Runs
 with `attach` and `stop`, Learning mode and the hostile test suite; v0.2.0 added
 the TUI preparation screen and the hard cgroup process cap; unreleased work adds
-the hard cgroup memory cap and the seccomp denylist.
+the hard cgroup memory cap, the Run-wide CPU budget and the seccomp denylist.
 
 Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
 

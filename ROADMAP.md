@@ -124,9 +124,11 @@ These are the parts that translate to a lightweight design.
 - seccomp denylist (done): the Landlock helper installs a classic-BPF filter
   before `exec`; dangerous syscalls fail with `EPERM`, and `--no-seccomp` opts
   out explicitly.
-- cgroups v2 hard CPU budget (memory is done via `memory.max`, the process cap
-  via `pids.max`; CPU stays on RLIMIT_CPU because `cpu.max` is a bandwidth
-  throttle, not a total-CPU budget).
+- cgroups v2 hard CPU budget (done): `--cpu-limit` is checked against the
+  per-Run cgroup's `cpu.stat`, so the whole Run stops at the total even when each
+  process stays under RLIMIT_CPU. `cpu.max` is not used because it throttles
+  bandwidth per period instead of bounding total CPU time; memory is done via
+  `memory.max` and the process cap via `pids.max`.
 - Windows-native backend (Job Objects + AppContainer) behind the same
   `Backend` trait.
 - Optional "paranoid mode" with a microVM backend (needs KVM, so test whether

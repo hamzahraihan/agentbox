@@ -249,6 +249,28 @@ pub fn unique_token(label: &str) -> String {
     format!("ABX{label}{nanos}")
 }
 
+/// Find a Run's cgroup under any delegated ancestor, matching
+/// `agentbox-<pid>-<nanos>`.
+///
+/// The parent the runner picks depends on which controllers it needs, so a
+/// hard-cap test cannot assume one controller-specific parent.
+pub fn find_run_cgroup(pid: u32) -> Option<PathBuf> {
+    let prefix = format!("agentbox-{pid}-");
+    agentbox_core::cgroup::ancestors()
+        .into_iter()
+        .find_map(|parent| {
+            std::fs::read_dir(&parent)
+                .ok()?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(&prefix))
+                })
+        })
+}
+
 fn kill_pid(pid: u32) {
     // SAFETY: pid came from /proc and kill only sends a signal.
     unsafe {
