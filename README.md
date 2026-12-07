@@ -306,6 +306,43 @@ agentbox attach --project ~/app
 agentbox log --project ~/app --violations
 ```
 
+### Using it well
+
+One Run is one command. agentbox is not a shell and holds no session: the child
+is a process tree that exits with your command, so start a fresh Run per task
+and pass a script when a task has several steps.
+
+- **Defaults are the safe ones.** The `strict` backend, network off, the seccomp
+  denylist and every limit are already on. Weakening one (`--net on`,
+  `--allow-dotenv`, `--allow-mnt`, `--no-seccomp`, a limit of `0`) is explicit,
+  printed on stderr as a Policy opt-out, and applies to that Run only.
+- **The project folder is the only durable place.** The sandbox `HOME` is a
+  fresh temporary directory that is deleted with the Run, and `/tmp` is a
+  private tmpfs. An agent login, cache or config written inside either does not
+  survive; keep such state in the project, or supply it per Run.
+- **Presets add reads and hosts, never credentials or writes.** `--agent` and
+  `--stack` only name paths and hostnames. Credentials come from the
+  [credential proxy](#credential-proxy) or the [MCP bridge](#delegating-from-a-host-agent),
+  and the real key stays in your config where the proxy can use it.
+- **Use `--overlay` for a command you do not trust.** The live project is
+  untouched until `agentbox apply`, and `diff` shows what would change before
+  the merge. Reach for `undo` only when the Run already touched the project.
+- **Read the evidence before loosening anything.** `agentbox log --violations`
+  lists what the sandbox refused or capped, and `agentbox learn` turns those
+  events into reviewable suggestions. Neither changes the config for you.
+
+| Common mistake | What happens instead |
+|---|---|
+| Project under `/mnt/c` | slow, and Landlock and bubblewrap behave differently there; keep it under `~/projects/...` |
+| Expecting an agent login or cache to persist | the sandbox `HOME` is deleted with the Run |
+| Building into `/tmp` or putting worktrees there | bubblewrap's private `/tmp` hides `agentbox-landlock`, so the Run fails closed with exit 125; use `/var/tmp` |
+| Reaching for `--net on` to "make it work" | the whole Run loses its network guarantee; name the hosts in `--net proxy` or use `--net install` |
+| Copying only the `agentbox` binary | a `strict` Run refuses with exit 125; install both binaries together |
+| Running agentbox inside another restricted sandbox | nested namespaces often fail; check `doctor` inside it first |
+
+Failures that come from the host rather than the command are in
+[Troubleshooting](#troubleshooting).
+
 ### `run` and `tui` flags
 
 | Flag | Default | Meaning |
@@ -471,8 +508,10 @@ loopback-only route with the configurable allow/denylist and credentials from th
 config file; it requires bubblewrap and fails closed without it. See
 [Credential proxy](#credential-proxy).
 
-**Filesystem.** Read-only root; the canonicalized project folder and a
-sandbox-local `HOME` are writable, and `/tmp` is a private tmpfs. `.git/hooks`,
+**Filesystem.** Read-only root; the canonicalized project folder is writable
+and is the only directory that outlives the Run. A sandbox-local `HOME` is
+writable but is a fresh temporary directory created for the Run and deleted
+afterwards, and `/tmp` is a private tmpfs. `.git/hooks`,
 `.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` stay read-only
 inside the project. `.env*` entries are invisible through a FUSE passthrough
 view: open, stat and directory listing all fail for them, while ordinary reads
