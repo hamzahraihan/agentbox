@@ -167,17 +167,26 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
     // The runner places each Run in a cgroup with `pids.max` when the host
     // delegates a subtree. Otherwise only the observed budget applies, which a
     // fork bomb can outrun, so say so like any other missing layer.
-    if settings.process_limit.is_some() && !agentbox_core::cgroup::supports(true, false) {
+    if settings.process_limit.is_some() && !agentbox_core::cgroup::supports(true, false, false) {
         enforced.unenforced.push(
             "hard process limit: no delegated cgroup v2 subtree; the runner observes the process count instead"
                 .to_string(),
         );
     }
     if settings.memory_limit.is_some()
-        && !agentbox_core::cgroup::supports(settings.process_limit.is_some(), true)
+        && !agentbox_core::cgroup::supports(settings.process_limit.is_some(), true, false)
     {
         enforced.unenforced.push(
             "hard memory limit: no delegated cgroup v2 memory controller; RLIMIT_AS still caps each process and the runner observes the total"
+                .to_string(),
+        );
+    }
+    // The CPU limit is two guards: RLIMIT_CPU per process, and the Run-wide
+    // total read from the cgroup's `cpu.stat`. Without a delegated cpu
+    // controller only the per-process guard remains.
+    if settings.cpu_limit.is_some() && !agentbox_core::cgroup::supports(false, false, true) {
+        enforced.unenforced.push(
+            "Run-wide CPU budget: no delegated cgroup v2 cpu controller; RLIMIT_CPU still caps each process"
                 .to_string(),
         );
     }
@@ -754,6 +763,40 @@ mod tests {
             "{:?}",
             resolved.plan.unenforced
         );
+    }
+
+    #[test]
+    fn resolve_reports_the_run_wide_cpu_budget_when_no_cpu_controller_is_delegated() {
+        if agentbox_core::cgroup::supports(false, false, true) {
+            eprintln!("skip: this host delegates a cgroup v2 cpu controller");
+            return;
+        }
+        let fixture = Fixture::new();
+        let resolved = resolve_run(&fixture.flags(), strict_probe).unwrap();
+        assert!(
+            resolved.plan.unenforced.iter().any(|notice| notice
+                == "Run-wide CPU budget: no delegated cgroup v2 cpu controller; RLIMIT_CPU still caps each process"),
+            "{:?}",
+            resolved.plan.unenforced
+        );
+    }
+
+    #[test]
+    fn resolve_does_not_report_a_cpu_budget_when_it_is_unlimited() {
+        let fixture = Fixture::new();
+        let mut flags = fixture.flags();
+        flags.cpu_limit = Some(0);
+        let resolved = resolve_run(&flags, strict_probe).unwrap();
+
+        assert!(resolved
+            .notices
+            .iter()
+            .any(|notice| notice == "policy opt-out: CPU limit is unlimited"));
+        assert!(!resolved
+            .plan
+            .unenforced
+            .iter()
+            .any(|notice| notice.starts_with("Run-wide CPU budget:")));
     }
 
     #[test]

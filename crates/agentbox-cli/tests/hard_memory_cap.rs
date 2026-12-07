@@ -12,13 +12,13 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use common::{
-    binary_with_helper, force_kill_tree, new_visible, poll_until_with, unique_token, Fixture,
-    LIMIT_EXIT, TIMEOUT_EXIT,
+    binary_with_helper, find_run_cgroup, force_kill_tree, new_visible, poll_until_with,
+    unique_token, Fixture, LIMIT_EXIT, TIMEOUT_EXIT,
 };
 
 /// How long the Run may take to create its cgroup, join it and be reaped.
@@ -38,7 +38,7 @@ struct Capped {
 impl Capped {
     /// Start a Run with `--memory-limit <cap>` and wait for its cgroup.
     fn start(fixture: &Fixture, cap: u64, timeout: u32, script: &str) -> Option<Self> {
-        let Some(parent) = agentbox_core::cgroup::delegated_parent_for(false, true) else {
+        let Some(_parent) = agentbox_core::cgroup::delegated_parent_for(false, true, false) else {
             println!("skip: no delegated cgroup v2 memory subtree on this host");
             return None;
         };
@@ -59,8 +59,8 @@ impl Capped {
             .spawn()
             .expect("start the sandboxed Run");
         let pid = child.id();
-        let found = poll_until_with(DEADLINE, || run_cgroup(&parent, pid).is_some())
-            .then(|| run_cgroup(&parent, pid))
+        let found = poll_until_with(DEADLINE, || find_run_cgroup(pid).is_some())
+            .then(|| find_run_cgroup(pid))
             .flatten();
         match found {
             Some(cgroup) => Some(Self {
@@ -75,8 +75,7 @@ impl Capped {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!(
-                    "no agentbox-{pid}-* cgroup appeared under {}; stderr:\n{}",
-                    parent.display(),
+                    "no agentbox-{pid}-* cgroup appeared under any delegated ancestor; stderr:\n{}",
                     fs::read_to_string(&errors).unwrap_or_default()
                 );
             }
@@ -105,20 +104,6 @@ impl Capped {
         force_kill_tree(self.pid, &self.token);
         status
     }
-}
-
-/// A Run's cgroup path, matching the `agentbox-<pid>-<nanos>` naming.
-fn run_cgroup(parent: &Path, pid: u32) -> Option<PathBuf> {
-    let prefix = format!("agentbox-{pid}-");
-    fs::read_dir(parent)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
-        })
 }
 
 /// The kernel cap is the policy's memory limit, the sandboxed command joins

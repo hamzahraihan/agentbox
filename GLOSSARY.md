@@ -32,6 +32,12 @@ _Avoid_: denial, breach
 A resource threshold reached during a run.
 _Avoid_: quota exceeded, cap hit
 
+**CPU budget**:
+The Run-wide CPU time read from the cgroup `cpu.stat` and checked against
+`--cpu-limit`, with `RLIMIT_CPU` kept as a per-process hard backstop. It is not
+`cpu.max`: that throttles bandwidth per period instead of bounding total CPU.
+_Avoid_: cpu.max quota, CPU throttle
+
 **Syscall denylist**:
 The seccomp filter the Landlock helper installs immediately before `exec`.
 It allows every syscall except a fixed set that only host-level tools need
