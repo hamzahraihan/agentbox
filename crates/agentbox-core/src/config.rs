@@ -498,17 +498,10 @@ fn parse_proxy(
         }
     }
 
-    if network == NetworkMode::Proxy {
-        if allow.is_empty() {
-            return Err(CoreError::Config(
-                "--net proxy requires a non-empty proxy.allow list".to_string(),
-            ));
-        }
-        if credentials.is_empty() {
-            return Err(CoreError::Config(
-                "--net proxy requires at least one [credentials.NAME] entry".to_string(),
-            ));
-        }
+    if network == NetworkMode::Proxy && allow.is_empty() {
+        return Err(CoreError::Config(
+            "--net proxy requires a non-empty proxy.allow list".to_string(),
+        ));
     }
 
     Ok(ProxySettings {
@@ -623,6 +616,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn proxy_mode_is_a_hostname_filter_without_credentials() {
+        let file: ConfigFile =
+            toml::from_str("[proxy]\nallow = [\"api.example.com\"]\n").expect("parse proxy config");
+
+        let settings = parse_proxy(&file, NetworkMode::Proxy, &[])
+            .expect("proxy mode must accept an allow list with no credentials");
+        assert_eq!(settings.allow, vec!["api.example.com".to_string()]);
+        assert!(settings.credentials.is_empty());
+    }
+
+    #[test]
+    fn proxy_mode_still_requires_an_allow_list() {
+        let file: ConfigFile =
+            toml::from_str("[proxy]\ndeny = [\"bad.example.com\"]\n").expect("parse proxy config");
+
+        let err = parse_proxy(&file, NetworkMode::Proxy, &[])
+            .expect_err("an empty allow list must be refused");
+        assert!(
+            format!("{err}").contains("non-empty proxy.allow"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
