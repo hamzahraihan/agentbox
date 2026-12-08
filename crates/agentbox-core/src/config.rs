@@ -323,10 +323,11 @@ pub fn resolve(
         );
     }
     if network == NetworkMode::Proxy {
-        notices.push(
-            "network is restricted to configured hosts through the credential proxy for this whole Run; credentials are injected by the host-side proxy"
-                .to_string(),
-        );
+        notices.push(if proxy.credentials.is_empty() {
+            "network is restricted to configured hosts through the host-side proxy for this whole Run; no credentials are injected".to_string()
+        } else {
+            "network is restricted to configured hosts through the credential proxy for this whole Run; credentials are injected by the host-side proxy".to_string()
+        });
     }
     if let Some(profile) = agent {
         notices.push(format!("agent preset: {}", profile.name));
