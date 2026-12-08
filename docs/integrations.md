@@ -63,6 +63,11 @@ not only the code, because a child can itself exit `123`.
 ### Persisted evidence
 
 - `agentbox log --violations` prints the Run's persisted violation log.
+  This log is not a feed of blocked writes: it records observed limit hits
+  (`ts`, `project`, `kind`) at `~/.config/agentbox/violations.jsonl`, and
+  kernel `EACCES`/`EROFS` denials from bubblewrap or Landlock are silent. A
+  headless `run` also does not enable the filtered view that emits `denied`, so
+  an empty violation stream does not mean nothing was blocked.
 - `agentbox learn --json` prints read-only suggestions as JSON; it never
   applies them.
 - `agentbox daemon` prints one run id; `agentbox attach` is read-only and
