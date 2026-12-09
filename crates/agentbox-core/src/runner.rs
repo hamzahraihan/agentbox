@@ -446,12 +446,21 @@ fn spawn_layered(
     if !has_bwrap {
         if let Some(root) = child.id() {
             if let Some(starttime) = limits::start_time(root) {
+                let root = root.to_string();
+                let starttime = starttime.to_string();
+                // The watchdog must know which pid is its parent: when the
+                // parent dies before the parent-death signal is armed, the
+                // kernel reparents it to the host's init, which is not always
+                // PID 1 (WSL uses a Relay pid).
+                let parent = std::process::id().to_string();
                 let mut watcher = std::process::Command::new(landlock::helper_path()?);
                 watcher.args([
                     "--kill-tree",
-                    &root.to_string(),
+                    &root,
                     "--kill-starttime",
-                    &starttime.to_string(),
+                    &starttime,
+                    "--parent",
+                    &parent,
                 ]);
                 watcher.stdin(std::process::Stdio::null());
                 watcher.stdout(std::process::Stdio::null());

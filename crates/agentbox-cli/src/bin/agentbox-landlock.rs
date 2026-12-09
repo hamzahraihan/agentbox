@@ -50,6 +50,9 @@ struct Cli {
     /// Start time of the tree root, used to avoid signalling a reused PID.
     #[arg(long, hide = true)]
     kill_starttime: Option<u64>,
+    /// PID that must remain our parent in watchdog mode.
+    #[arg(long, hide = true)]
+    parent: Option<u32>,
     /// Install the seccomp denylist after the Landlock ruleset, before exec.
     #[arg(long, hide = true)]
     seccomp: bool,
@@ -84,7 +87,10 @@ fn main() {
 /// never returns.
 fn run(cli: &Cli) -> i32 {
     if let (Some(root), Some(starttime)) = (cli.kill_tree, cli.kill_starttime) {
-        return watchdog(root, starttime);
+        let Some(parent) = cli.parent else {
+            return fail("--kill-tree requires --parent");
+        };
+        return watchdog(root, starttime, parent);
     }
     if cli.mount_ns {
         let ops = match parse_mount_ops(cli) {
@@ -122,7 +128,7 @@ fn run(cli: &Cli) -> i32 {
     exec(cli)
 }
 
-fn watchdog(root: u32, starttime: u64) -> i32 {
+fn watchdog(root: u32, starttime: u64, parent: u32) -> i32 {
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         // SAFETY: the set is initialised before use; sigemptyset and sigaddset
@@ -133,11 +139,16 @@ fn watchdog(root: u32, starttime: u64) -> i32 {
         // SAFETY: prctl only sets this process's parent-death signal with a
         // valid signal number and no pointers.
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-        // SAFETY: getppid has no side effects. Reparenting means the parent
-        // died before prctl took effect.
-        if libc::getppid() == 1 {
-            // SAFETY: raise targets this thread where SIGTERM is blocked, so
-            // the signal stays pending until sigwait dequeues it.
+        // The signal only covers a parent that dies after prctl. If the parent
+        // died before this process armed it, the kernel reparents us to the
+        // host's init process instead, which is not always PID 1 (WSL uses a
+        // Relay pid). Comparing against the pid the caller recorded catches
+        // that case regardless of what the host uses for init.
+        //
+        // SAFETY: getppid has no side effects, and raise targets this thread
+        // where SIGTERM is blocked, so the signal stays pending until sigwait
+        // dequeues it.
+        if libc::getppid() != parent as libc::pid_t {
             libc::raise(libc::SIGTERM);
         }
     }

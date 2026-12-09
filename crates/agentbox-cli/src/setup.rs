@@ -448,6 +448,7 @@ fn git_head(project: &Path) -> Option<String> {
 
 fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
+    let parent = std::process::id();
     let mut command = std::process::Command::new(exe);
     command
         .arg("__watchdog")
@@ -460,12 +461,12 @@ fn spawn_watchdog(mountpoint: &Path) -> std::io::Result<std::process::Child> {
     // SAFETY: pre_exec runs in the forked child before exec. watchdog_pre_exec
     // uses only async-signal-safe libc calls and performs no allocation or locking.
     unsafe {
-        command.pre_exec(watchdog_pre_exec);
+        command.pre_exec(move || watchdog_pre_exec(parent));
     }
     command.spawn()
 }
 
-fn watchdog_pre_exec() -> std::io::Result<()> {
+fn watchdog_pre_exec(parent: u32) -> std::io::Result<()> {
     // SAFETY: prctl only sets this child's parent-death signal. SIGTERM is
     // a valid signal number and prctl is async-signal-safe.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
@@ -484,9 +485,11 @@ fn watchdog_pre_exec() -> std::io::Result<()> {
     if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: getppid has no side effects. Reparenting to init means the
-    // parent died before prctl took effect, so wake the watchdog now.
-    if unsafe { libc::getppid() } == 1 {
+    // SAFETY: getppid has no side effects. If the recorded parent is no longer
+    // ours, it died before prctl armed the signal; the kernel reparents us to
+    // the host's init, which is not always PID 1 (WSL uses a Relay pid), so
+    // wake the watchdog now.
+    if unsafe { libc::getppid() } != parent as libc::pid_t {
         // SAFETY: raise targets this thread, where SIGTERM is blocked, so
         // it stays pending until sigwait dequeues it in watchdog mode.
         unsafe {

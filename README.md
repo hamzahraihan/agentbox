@@ -509,7 +509,12 @@ process-level isolation, not a microVM: read the
 **Process.** A new session plus PID, IPC and UTS namespaces, and
 `--die-with-parent`. The whole tree is killed on timeout or when the Run is
 killed. A Landlock-only Run uses a parent-death watchdog instead, so a `SIGKILL`
-on agentbox still takes the tree down (`crates/agentbox-cli/tests/cleanup.rs`).
+on agentbox still takes the tree down
+(`crates/agentbox-cli/tests/cleanup.rs`, `crates/agentbox-cli/tests/watchdog_parent.rs`).
+The watchdog is handed the pid it was started under, because the
+`getppid() == 1` check would miss a parent that died before the parent-death
+signal was armed: the kernel reparents the child to the host's init, which is
+not PID 1 on WSL (a `Relay` pid).
 
 **Network.** Isolated by default. `--net on` opts out for the whole Run and gives
 the child full host access. `--net install` keeps the Run on loopback behind an
