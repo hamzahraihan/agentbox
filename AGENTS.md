@@ -201,6 +201,8 @@ Write escape tests first and drive tests through public interfaces. See
 `CODING_STANDARDS.md#testing` for the hostile-suite coverage list and fixture
 rules. Interactive terminal behavior needs a committed PTY test; a disposable
 script outside the repository is evidence, not a regression guard.
+Clean up stray test processes by explicit PID (`pgrep -f … | grep -v $$`);
+`pkill -f <pattern>` also matches the invoking shell's own command line.
 
 ## 10. Code style
 
@@ -266,6 +268,7 @@ agentbox learn --project <dir>
 - `ROADMAP.md`: planned features and priorities.
 - `README.md`: usage, measured benchmark table, verification coverage, and the link to this threat model.
 - `CODING_STANDARDS.md`: testing and style rules for reviewers.
+- `docs/integrations.md`: host-tool contract (Gauntlet, MCP bridge, Antakarsa); read before integrating or answering about external hosts.
 
 ## Agent skills
 
