@@ -519,7 +519,6 @@ fn direct_loopback_is_blocked_even_after_clearing_proxy_env() {
 fn invalid_proxy_config_fails_closed_without_running_the_command() {
     let cases: &[(&str, &str)] = &[
         ("missing allow", NO_ALLOW_CONFIG),
-        ("missing credential", NO_CREDENTIAL_CONFIG),
         ("credential host outside allow", HOST_OUTSIDE_ALLOW_CONFIG),
         ("denied credential host", DENIED_CREDENTIAL_HOST_CONFIG),
     ];
@@ -543,6 +542,50 @@ fn invalid_proxy_config_fails_closed_without_running_the_command() {
             "{name} must refuse to run the child command"
         );
     }
+}
+
+#[test]
+fn credential_free_proxy_config_is_a_hostname_filter() {
+    let fixture = Fixture::new();
+
+    let output = run_proxy(
+        &fixture,
+        NO_CREDENTIAL_CONFIG,
+        None,
+        &["python3", "-c", env_script()],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "an allow list with no credential must start the sandbox: stdout {} stderr {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains("MY_API_KEY=<unset>") && out.contains("MY_BASE_URL=<unset>"),
+        "no credential may be invented for a filter-only proxy: {out}"
+    );
+    assert!(
+        out.contains("AGENTBOX_PROXY_BASE_URL=http://127.0.0.1:3128"),
+        "the child must still see the proxy base URL: {out}"
+    );
+    assert!(
+        out.contains("HTTP_PROXY=http://127.0.0.1:3128")
+            && out.contains("HTTPS_PROXY=http://127.0.0.1:3128"),
+        "proxy env vars must be set for the child: {out}"
+    );
+    assert!(
+        stderr(&output).contains("no credentials are injected"),
+        "the notice must not claim injection when no credential is configured: {}",
+        stderr(&output)
+    );
+    assert!(
+        !out.contains("real-secret-123") && !stderr(&output).contains("real-secret-123"),
+        "the real secret must never reach the child: stdout {out} stderr {}",
+        stderr(&output)
+    );
 }
 
 #[test]

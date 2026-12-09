@@ -388,6 +388,13 @@ cap. An OOM kill is read from `memory.events` and reported as
 subtree the Run keeps RLIMIT_AS and the observed budget, and prints
 `agentbox: not enforced: hard memory limit: ...`.
 
+RLIMIT_AS counts virtual address space, not resident memory. Runtimes that
+reserve a large address space up front — the Bun/JSC engines many coding agents
+ship, and the JVM — are killed at startup even when they would use a few hundred
+megabytes of RAM. Raise `--memory-limit` for those agents (a terabyte of
+address space is a normal reservation) or run them where the host delegates a
+cgroup `memory` subtree, in which case `memory.max` bounds real usage.
+
 The CPU limit has two guards. RLIMIT_CPU caps each process, and the same value
 is checked against the Run-wide `cpu.stat` of the per-Run cgroup when the host
 delegates the cpu controller, so a tree of processes that each stay under the
@@ -588,6 +595,13 @@ The real key stays in the host config and proxy. The child environment gets
 when `base_url_env` is set. The proxy injects the real credential only into
 absolute-form HTTP requests through it. CONNECT tunnels are filtered by
 hostname but are not intercepted or modified.
+
+`proxy.allow` is the only required table in proxy mode. `[credentials.NAME]`
+entries are optional: an agent that already holds its own key (for example one
+that authenticates over TLS to a provider) can run under `--net proxy` with no
+credentials at all, and the mode then acts purely as the hostname filter. That
+is the way to constrain egress for an agent whose credentials come from a file
+the host deliberately placed in the project.
 
 Limits:
 

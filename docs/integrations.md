@@ -111,6 +111,9 @@ missing, do not assume network isolation was configured the way the host asked.
 - Use the [credential proxy](../README.md#credential-proxy) (the child sees a
   placeholder and a base URL) or a file the host deliberately places in the
   project. Do not weaken the environment rules to make an agent work.
+- `proxy.allow` is required in proxy mode; `[credentials.NAME]` entries are not.
+  A host whose agent already holds its own key can use `--net proxy` as a plain
+  hostname filter, which is still tighter than `--net on`.
 
 ## What agentbox does not provide
 
