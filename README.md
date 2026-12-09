@@ -1005,8 +1005,11 @@ What shipped in each version is on the
 versions added the Policy file, protected paths, the WSL `/mnt` guard, snapshots
 and undo, the credential proxy, agent presets and stack templates, daemon Runs
 with `attach` and `stop`, Learning mode and the hostile test suite; v0.2.0 added
-the TUI preparation screen and the hard cgroup process cap; unreleased work adds
-the hard cgroup memory cap, the Run-wide CPU budget and the seccomp denylist.
+the TUI preparation screen and the hard cgroup process cap; v0.3.0 adds the
+per-Run mount namespace for the filtered view, the hard cgroup memory cap, the
+Run-wide CPU budget, the seccomp denylist, the sandboxed OpenCode MCP bridge,
+a credential-free `--net proxy` hostname filter, and the watchdog parent-PID
+fix.
 
 Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
 
