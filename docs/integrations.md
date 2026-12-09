@@ -131,7 +131,10 @@ knows about either.
   --memory-limit ... --timeout ... -- /bin/sh -c ...` and parses the version 1
   events above.
 - **Antakarsa** (worktree manager) has an agentbox runner behind a frozen
-  interface contract. Its contract currently expects `--profile` and
-  `--violations-json`, which agentbox does not implement; it has not yet been
-  exercised against a real agentbox binary. Reconcile it on the Antakarsa side
-  or through a thin adapter before relying on it.
+  interface contract (its `docs/agentbox-contract.md`, version 2). Version 1
+  described `run --profile <json> --violations-json`, which agentbox never
+  published; version 2 uses the documented surface above (`run --project ...
+  --json --net off|proxy ...`) and has been exercised against a real agentbox
+  binary, including a real-agent run recorded in Antakarsa's evidence page of
+  2026-12-08. Antakarsa reports `agentbox --version` verbatim, so keep the
+  crate version in step with release tags.
