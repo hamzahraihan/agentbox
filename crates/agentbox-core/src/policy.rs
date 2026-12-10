@@ -240,6 +240,31 @@ pub fn validate_project_root(project: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Refuse writable roots that are too broad to bind writable.
+///
+/// A writable bind exposes the whole subtree, so the same roots refused as
+/// project directories in [`validate_project_root`] are refused here: `/`,
+/// `/home`, `/root`, the user's home directory, and ancestors of home. The
+/// check runs on the canonical path, so spellings like `/.` or a symlink to
+/// `/` cannot slip past a literal-string check.
+fn refuse_writable_root(path: &Path) -> Result<(), CoreError> {
+    if path == Path::new("/") || path == Path::new("/home") || path == Path::new("/root") {
+        return Err(CoreError::ProjectRootRefused(format!(
+            "refusing to bind {} writable: too broad a root",
+            path.display()
+        )));
+    }
+    if let Some(home) = user_home() {
+        if path == home || home.starts_with(path) {
+            return Err(CoreError::ProjectRootRefused(format!(
+                "refusing to bind {} writable: it is the user home directory or an ancestor of it",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Policy {
     /// Build a policy for *project*, canonicalizing the path and computing the
     /// sandbox home: the caller-supplied `--home-dir` when set, otherwise a
@@ -282,11 +307,6 @@ impl Policy {
 
         let mut writable_paths = Vec::new();
         for candidate in &settings.writable_paths {
-            if candidate.as_os_str() == "/" {
-                return Err(CoreError::ProjectRootRefused(
-                    "writable path must not be the filesystem root".into(),
-                ));
-            }
             std::fs::create_dir_all(candidate).map_err(|err| {
                 CoreError::ProjectRootRefused(format!(
                     "cannot create writable path {}: {err}",
@@ -299,6 +319,7 @@ impl Policy {
                     candidate.display()
                 ))
             })?;
+            refuse_writable_root(&canonical)?;
             if canonical == project {
                 continue;
             }

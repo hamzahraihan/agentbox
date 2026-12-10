@@ -109,7 +109,10 @@ missing, do not assume network isolation was configured the way the host asked.
   applies to that Run only.
 - The child's environment is scrubbed to an allowlist (`PATH`, a sandbox-local
   `HOME`, `LANG`, `TERM`). API keys are never inherited. A host cannot pass a
-  secret by exporting it in the parent environment.
+  secret by exporting it in the parent environment. A host that needs durable
+  agent state outside the project passes `--writable-path DIR` explicitly
+  (repeatable, CLI-only, announced as a policy opt-out); the directory is
+  caller-owned and its contents are not snapshotted.
 - Use the [credential proxy](../README.md#credential-proxy) (the child sees a
   placeholder and a base URL) or a file the host deliberately places in the
   project. Do not weaken the environment rules to make an agent work.

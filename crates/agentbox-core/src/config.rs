@@ -386,6 +386,16 @@ pub fn resolve(
             );
         }
     }
+    if !writable_paths.is_empty() {
+        let listed = writable_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        notices.push(format!(
+            "policy opt-out: writable paths outside the project: {listed}"
+        ));
+    }
     for (name, value) in [
         ("wall timeout", timeout.map(|d| d.as_secs())),
         ("memory limit", memory_limit),

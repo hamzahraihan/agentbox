@@ -31,7 +31,10 @@ Two frontends share one core:
 
 **Defends against**
 
-- Accidental writes or deletes outside the project folder.
+- Accidental writes or deletes outside the project folder (explicit
+  exception: caller-supplied `--writable-path` roots, CLI-only,
+  canonicalized, broad roots refused, announced as a policy opt-out;
+  `crates/agentbox-cli/tests/writable_path.rs`).
 - Prompt injection: hostile text telling the agent to read secrets or send
   them out.
 - Secret leakage through environment variables, including `/proc/*/environ`
@@ -186,7 +189,12 @@ cargo run -p agentbox-cli -- doctor
 ## 8. Security invariants (never break these)
 
 1. **Default policy:** read-write access only to the project folder, minimal
-   read-only system paths, network off, scrubbed environment.
+   read-only system paths, network off, scrubbed environment. Explicit
+   exception: caller-supplied `--writable-path` roots (CLI-only, so no
+   project policy file can widen writes), canonicalized with broad roots
+   refused — `/`, `/home`, `/root`, the home directory and its ancestors
+   (§8.3 applies to them too); announced as a policy opt-out and
+   caller-owned (created if missing, never deleted, not snapshotted).
 2. **Environment:** the child starts empty plus an allowlist (`PATH`, `HOME`
    pointing at a sandbox dir, `LANG`, `TERM`). API keys are never inherited.
 3. **Paths:** canonicalize (resolve symlinks) before adding any path to a
@@ -248,6 +256,10 @@ agentbox learn --project <dir>
 - Exit codes: the child's own code is passed through, `124` timeout, `123`
   resource limit or budget hit or canary stop (`--canary-stop`), `125`
   sandbox setup or policy error. See the README for the current mapping.
+- `--writable-path DIR` (repeatable) binds a caller-supplied directory
+  writable at its real path. CLI-only; refused when it resolves to `/`,
+  `/home`, `/root`, the home directory, or an ancestor of home; announced
+  as a policy opt-out.
 - `undo` exit codes: `0` success, `2` no snapshot matched, `125` refused project
   root or invalid snapshot metadata, `1` I/O or restore failure.
 - `daemon` prints one run id on stdout after the supervisor is ready; the
