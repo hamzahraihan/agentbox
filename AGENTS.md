@@ -55,7 +55,9 @@ Two frontends share one core:
   the Run with exit 123 and no second `limit_hit` event
   ([ADR 0027](docs/adr/0027-canary-stop-semantics.md)); runs without the
   filtered view (overlay, `--allow-dotenv`) print a not-enforced notice, and
-  `--no-canaries` is an explicit, logged opt-out.
+  `--no-canaries` is an explicit, logged opt-out. Stop mode is covered on
+  every frontend (`tests/canary.rs`, `tests/canary_stop_pty.rs`, and the
+  daemon journal test in `tests/daemon.rs`).
 - Runaway processes: fork bombs, infinite loops, memory or disk exhaustion
   (`crates/agentbox-cli/tests/limits.rs`; a hard `pids.max`, `memory.max` and
   Run-wide CPU budget from `cpu.stat` where the host delegates a cgroup v2
