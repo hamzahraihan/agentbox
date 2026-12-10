@@ -43,6 +43,7 @@ else; agentbox's own messages go to stderr. Every object is an envelope with
 | `stderr` | `text` | One line of the child's stderr |
 | `limit_hit` | `kind` | A limit or budget was hit (`timeout`, `CPU limit`, `memory limit`, `file size limit`, ...) |
 | `denied` | `path`, `kind`, `policy_change` | The filtered view denied a path; `policy_change` names the Policy key a one-Run approval would loosen |
+| `canary_read` | `path` | A honeypot canary was read through the filtered view; alert-only (the Run continues, no contents logged; [ADR 0026](adr/0026-honeypot-canary-alerts.md)) |
 | `exited` | `code`, `timed_out` | The Run ended; `code` is null when a signal or the harness ended it |
 
 Version 1 is additive-only. A host must reject an envelope whose `version` it
@@ -64,6 +65,7 @@ not only the code, because a child can itself exit `123`.
 
 - `agentbox log --violations` prints the Run's persisted violation log.
   This log is not a feed of blocked writes: it records observed limit hits
+  and honeypot canary reads
   (`ts`, `project`, `kind`) at `~/.config/agentbox/violations.jsonl`, and
   kernel `EACCES`/`EROFS` denials from bubblewrap or Landlock are silent. A
   headless `run` also does not enable the filtered view that emits `denied`, so

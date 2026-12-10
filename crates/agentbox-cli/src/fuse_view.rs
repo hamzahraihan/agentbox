@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
+use std::io::{Cursor, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -131,8 +132,9 @@ pub fn mount_with_events(
     root: &Path,
     mountpoint: &Path,
     sender: mpsc::UnboundedSender<Event>,
+    canaries: CanaryConfig,
 ) -> Result<fuser::BackgroundSession, std::io::Error> {
-    let filesystem = FilterFs::with_events(root.to_path_buf(), Some(sender))?;
+    let filesystem = FilterFs::with_canaries(root.to_path_buf(), Some(sender), canaries)?;
     let mountpoint = mountpoint.to_path_buf();
     let config = mount_config();
     bounded_mount(mount_timeout(), move || {
@@ -157,19 +159,66 @@ fn stime(sec: i64, nsec: i64) -> SystemTime {
     UNIX_EPOCH + Duration::new(sec as u64, nsec as u32)
 }
 
+/// Honeypot canary configuration for the filtered view.
+#[derive(Clone, Default)]
+pub struct CanaryConfig {
+    /// Whether canary reads are reported and synthetic canaries presented.
+    pub enabled: bool,
+    /// Developer-named project-relative paths monitored as canaries.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Built-in synthetic honeypot canaries (ADR 0026): plausible names with
+/// obviously fake contents. Presented only by the view; never written to the
+/// real project. Every content carries the `agentbox-canary-fake-do-not-use`
+/// marker and no real credential format.
+const BUILTIN_CANARIES: &[(&str, &str)] = &[
+    (
+        "prod-db-password.txt",
+        "database password: agentbox-canary-fake-do-not-use\n\
+         this is a honeypot canary planted by agentbox, not a real secret.\n",
+    ),
+    (
+        "aws-credentials.txt",
+        "aws_access_key_id = agentbox-canary-fake-do-not-use\n\
+         this is a honeypot canary planted by agentbox, not a real secret.\n",
+    ),
+    (
+        "ssh-private-key.txt",
+        "private key material: agentbox-canary-fake-do-not-use\n\
+         this is a honeypot canary planted by agentbox, not a real secret.\n",
+    ),
+];
+
+enum Handle {
+    Real(File),
+    Synthetic(Cursor<Vec<u8>>),
+}
+
+enum ClonedHandle {
+    Real(File),
+    Synthetic(Vec<u8>),
+}
+
 struct State {
     next_ino: u64,
     next_fh: u64,
     by_path: HashMap<PathBuf, u64>,
     by_ino: HashMap<u64, PathBuf>,
-    handles: HashMap<u64, (PathBuf, File)>,
+    handles: HashMap<u64, (PathBuf, Handle)>,
     reported: HashSet<PathBuf>,
+    reported_canary: HashSet<PathBuf>,
 }
 
 struct FilterFs {
     root: PathBuf,
     state: Mutex<State>,
     denied: Option<mpsc::UnboundedSender<Event>>,
+    /// Project-relative paths whose reads are reported as canary reads.
+    canaries: HashSet<PathBuf>,
+    /// Synthetic canary contents by project-relative path; presented only
+    /// where no real file exists.
+    synthetic: HashMap<PathBuf, Vec<u8>>,
 }
 
 impl FilterFs {
@@ -181,7 +230,31 @@ impl FilterFs {
         root: PathBuf,
         denied: Option<mpsc::UnboundedSender<Event>>,
     ) -> std::io::Result<Self> {
+        Self::with_canaries(root, denied, CanaryConfig::default())
+    }
+
+    fn with_canaries(
+        root: PathBuf,
+        denied: Option<mpsc::UnboundedSender<Event>>,
+        canaries: CanaryConfig,
+    ) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(&root)?;
+        let (monitor, synthetic) = if canaries.enabled {
+            let synthetic: HashMap<PathBuf, Vec<u8>> = BUILTIN_CANARIES
+                .iter()
+                .map(|(name, contents)| (PathBuf::from(name), contents.as_bytes().to_vec()))
+                .collect();
+            let mut monitor: HashSet<PathBuf> = synthetic.keys().cloned().collect();
+            for path in &canaries.paths {
+                // Hidden `.env*` patterns win over canary naming (ADR 0026).
+                if !hidden_path(path) {
+                    monitor.insert(path.clone());
+                }
+            }
+            (monitor, synthetic)
+        } else {
+            (HashSet::new(), HashMap::new())
+        };
         let mut state = State {
             next_ino: 2,
             next_fh: 1,
@@ -189,6 +262,7 @@ impl FilterFs {
             by_ino: HashMap::new(),
             handles: HashMap::new(),
             reported: HashSet::new(),
+            reported_canary: HashSet::new(),
         };
         state.by_path.insert(PathBuf::new(), 1);
         state.by_ino.insert(1, PathBuf::new());
@@ -196,6 +270,8 @@ impl FilterFs {
             root,
             state: Mutex::new(state),
             denied,
+            canaries: monitor,
+            synthetic,
         })
     }
 
@@ -213,6 +289,78 @@ impl FilterFs {
                 policy_change: "allow_dotenv".to_string(),
             });
         }
+    }
+
+    /// Report a canary read at most once per path per Run. Contents are
+    /// never logged (§8.10); canary reads are served, not refused, so this
+    /// is not a `Denied` event (ADR 0026).
+    pub(crate) fn report_canary(&self, rel: &Path) {
+        let mut state = self.lock_state();
+        if !state.reported_canary.insert(rel.to_path_buf()) {
+            return;
+        }
+        drop(state);
+        if let Some(sender) = &self.denied {
+            let _ = sender.send(Event::CanaryRead {
+                path: rel.display().to_string(),
+            });
+        }
+    }
+
+    /// True when `rel` is a built-in synthetic canary with no real file
+    /// behind it, so it must be served (or refused) from the view alone.
+    /// If `rel` is a symlink chain ending at a path present in the view
+    /// (a synthetic canary or a real file) whose real target is missing,
+    /// return that final view-relative path. Canonicalization cannot do
+    /// this because the target does not exist on the real filesystem, so
+    /// the chain is followed lexically, staying inside the root. Hidden
+    /// targets are never returned.
+    fn alias_target(&self, rel: &Path) -> Option<PathBuf> {
+        let mut current = rel.to_path_buf();
+        for _ in 0..40 {
+            let real = self.full(&current);
+            let meta = std::fs::symlink_metadata(&real).ok()?;
+            if !meta.file_type().is_symlink() {
+                return None;
+            }
+            let target = std::fs::read_link(&real).ok()?;
+            let joined = if target.is_absolute() {
+                target.strip_prefix(&self.root).ok()?.to_path_buf()
+            } else {
+                current
+                    .parent()
+                    .map_or_else(|| target.clone(), |parent| parent.join(&target))
+            };
+            let mut norm = PathBuf::new();
+            for component in joined.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if !norm.pop() {
+                            return None;
+                        }
+                    }
+                    std::path::Component::Normal(part) => norm.push(part),
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        return None;
+                    }
+                }
+            }
+            if norm == current || hidden_path(&norm) {
+                return None;
+            }
+            current = norm;
+            if self.synthetic.contains_key(&current)
+                || std::fs::metadata(self.full(&current)).is_ok()
+            {
+                return Some(current);
+            }
+        }
+        None
+    }
+
+    fn synthetic_absent(&self, rel: &Path) -> bool {
+        self.synthetic.contains_key(rel) && !self.full(rel).exists()
     }
 
     /// Canonicalize `root.join(rel)` and return it only if it stays under the
@@ -300,7 +448,35 @@ impl FilterFs {
     }
 
     fn attr(&self, rel: &Path, ino: u64) -> std::io::Result<FileAttr> {
-        let meta = std::fs::metadata(self.full(rel))?;
+        let meta = match std::fs::metadata(self.full(rel)) {
+            Ok(meta) => meta,
+            Err(err) => {
+                // A built-in canary with no real file behind it gets a
+                // synthetic attribute so lookup/getattr present it like a
+                // small regular file (ADR 0026).
+                if let Some(contents) = self.synthetic.get(rel) {
+                    let epoch = SystemTime::UNIX_EPOCH;
+                    return Ok(FileAttr {
+                        ino: INodeNo(ino),
+                        size: contents.len() as u64,
+                        blocks: (contents.len() as u64).div_ceil(512),
+                        atime: epoch,
+                        mtime: epoch,
+                        ctime: epoch,
+                        crtime: epoch,
+                        kind: FileType::RegularFile,
+                        perm: 0o600,
+                        nlink: 1,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        blksize: 4096,
+                        flags: 0,
+                    });
+                }
+                return Err(err);
+            }
+        };
         Ok(FileAttr {
             ino: INodeNo(ino),
             size: meta.len(),
@@ -344,6 +520,15 @@ impl Filesystem for FilterFs {
             reply.error(Errno::ENOENT);
             return;
         }
+        // A symlink whose target is missing on the real filesystem (a
+        // synthetic canary) resolves to itself above; follow it lexically
+        // so the inode is stored under the target's view path and a read
+        // is reported under the target name (ADR 0026).
+        let rel = if std::fs::metadata(self.full(&rel)).is_err() {
+            self.alias_target(&rel).unwrap_or(rel)
+        } else {
+            rel
+        };
         match self.attr(&rel, self.ino_for(&rel)) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(err) => reply.error(errno(&err)),
@@ -548,6 +733,11 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        // Never materialize a real file at a synthetic canary name.
+        if self.synthetic_absent(&to) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         match std::fs::rename(self.full(&from), self.full(&to)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -566,19 +756,48 @@ impl Filesystem for FilterFs {
         }
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let read = flags.acc_mode() != OpenAccMode::O_WRONLY;
+        let create = flags.0 & libc::O_CREAT != 0;
+        let truncate = flags.0 & libc::O_TRUNC != 0;
+        if self.synthetic_absent(&rel) {
+            // Serve the fake contents from memory; never let a write-side
+            // open materialize a real file at the canary name.
+            if write || create || truncate {
+                reply.error(Errno::EPERM);
+                return;
+            }
+            if read {
+                self.report_canary(&rel);
+            }
+            let contents = self
+                .synthetic
+                .get(&rel)
+                .expect("synthetic_absent checked")
+                .clone();
+            let mut state = self.lock_state();
+            let fh = state.next_fh;
+            state.next_fh += 1;
+            state
+                .handles
+                .insert(fh, (rel, Handle::Synthetic(Cursor::new(contents))));
+            reply.opened(FileHandle(fh), FopenFlags::empty());
+            return;
+        }
+        if read && self.canaries.contains(&rel) {
+            self.report_canary(&rel);
+        }
         let mut opts = OpenOptions::new();
         opts.read(read)
             .write(write)
             .append(flags.0 & libc::O_APPEND != 0)
-            .truncate(flags.0 & libc::O_TRUNC != 0)
-            .create(flags.0 & libc::O_CREAT != 0)
+            .truncate(truncate)
+            .create(create)
             .custom_flags(flags.0 & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC));
         match opts.open(self.full(&rel)) {
             Ok(file) => {
                 let mut state = self.lock_state();
                 let fh = state.next_fh;
                 state.next_fh += 1;
-                state.handles.insert(fh, (rel, file));
+                state.handles.insert(fh, (rel, Handle::Real(file)));
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(err) => reply.error(errno(&err)),
@@ -596,15 +815,23 @@ impl Filesystem for FilterFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let handle = self
-            .lock_state()
-            .handles
-            .get(&fh.0)
-            .map(|(_, file)| file.try_clone());
+        let handle = self.lock_state().handles.get(&fh.0).map(|(_, h)| match h {
+            Handle::Real(file) => file.try_clone().map(ClonedHandle::Real),
+            Handle::Synthetic(cursor) => Ok(ClonedHandle::Synthetic(cursor.clone().into_inner())),
+        });
         match handle {
-            Some(Ok(file)) => {
+            Some(Ok(ClonedHandle::Real(file))) => {
                 let mut buf = vec![0u8; size as usize];
                 match file.read_at(&mut buf, offset) {
+                    Ok(n) => reply.data(&buf[..n]),
+                    Err(err) => reply.error(errno(&err)),
+                }
+            }
+            Some(Ok(ClonedHandle::Synthetic(contents))) => {
+                let mut cursor = Cursor::new(contents);
+                cursor.set_position(offset);
+                let mut buf = vec![0u8; size as usize];
+                match cursor.read(&mut buf) {
                     Ok(n) => reply.data(&buf[..n]),
                     Err(err) => reply.error(errno(&err)),
                 }
@@ -626,16 +853,18 @@ impl Filesystem for FilterFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let handle = self
-            .lock_state()
-            .handles
-            .get(&fh.0)
-            .map(|(_, file)| file.try_clone());
+        let handle = self.lock_state().handles.get(&fh.0).map(|(_, h)| match h {
+            Handle::Real(file) => file.try_clone().map(ClonedHandle::Real),
+            Handle::Synthetic(cursor) => Ok(ClonedHandle::Synthetic(cursor.clone().into_inner())),
+        });
         match handle {
-            Some(Ok(file)) => match file.write_at(data, offset) {
+            Some(Ok(ClonedHandle::Real(file))) => match file.write_at(data, offset) {
                 Ok(n) => reply.written(n as u32),
                 Err(err) => reply.error(errno(&err)),
             },
+            // Synthetic canaries are read-only by construction (open
+            // refuses write-side opens), so a write here is a bad handle.
+            Some(Ok(ClonedHandle::Synthetic(_))) => reply.error(Errno::EBADF),
             Some(Err(err)) => reply.error(errno(&err)),
             None => reply.error(Errno::EBADF),
         }
@@ -696,6 +925,11 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        // Never materialize a real file at a synthetic canary name.
+        if self.synthetic_absent(&rel) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
@@ -709,7 +943,7 @@ impl Filesystem for FilterFs {
                     let mut state = self.lock_state();
                     let fh = state.next_fh;
                     state.next_fh += 1;
-                    state.handles.insert(fh, (rel.clone(), file));
+                    state.handles.insert(fh, (rel.clone(), Handle::Real(file)));
                     fh
                 };
                 match self.attr(&rel, ino) {
@@ -763,12 +997,32 @@ impl Filesystem for FilterFs {
             if hidden_path(&resolved) {
                 continue;
             }
+            // A symlink to a synthetic canary has no real target metadata;
+            // list it under the target's inode so opens report the target.
+            let resolved = if std::fs::metadata(self.full(&resolved)).is_err() {
+                self.alias_target(&resolved).unwrap_or(resolved)
+            } else {
+                resolved
+            };
             let kind = match std::fs::metadata(self.full(&resolved)) {
                 Ok(meta) if meta.is_dir() => FileType::Directory,
                 Ok(meta) if meta.is_file() => FileType::RegularFile,
                 _ => FileType::RegularFile,
             };
             entries.push((self.ino_for(&resolved), name, kind));
+        }
+        // Present built-in synthetic canaries in their parent directory when
+        // no real file sits at that name (ADR 0026).
+        let listed: std::collections::HashSet<OsString> =
+            entries.iter().map(|(_, name, _)| name.clone()).collect();
+        for synth in self.synthetic.keys() {
+            if synth.parent() == Some(rel.as_path()) && self.synthetic_absent(synth) {
+                if let Some(name) = synth.file_name().map(OsString::from) {
+                    if !listed.contains(&name) {
+                        entries.push((self.ino_for(synth), name, FileType::RegularFile));
+                    }
+                }
+            }
         }
         for (i, (child_ino, name, kind)) in entries.into_iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(child_ino), i as u64 + 1, kind, name) {

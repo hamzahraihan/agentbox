@@ -212,15 +212,20 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         Err(err) => return fail(&err),
     };
     setup::report_notices(&resolved.notices);
-    let prepared = match setup::prepare(resolved, command, None, None) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+    let prepared = match setup::prepare(resolved, command, Some(tx.clone()), None) {
         Ok(prepared) => prepared,
         Err(err) => return fail(&err),
     };
     let project = prepared.policy.project.clone();
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let consumer = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
+            if let Event::CanaryRead { path } = &event {
+                if let Err(err) = violations::append(&format!("canary read: {path}"), &project) {
+                    eprintln!("agentbox: {err}");
+                }
+            }
             if json {
                 match serde_json::to_string(&agentbox_core::EventEnvelope::new(event)) {
                     Ok(line) => {
@@ -255,6 +260,10 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                     }
                     let _ = std::io::stderr().flush();
                 }
+                Event::CanaryRead { path } => {
+                    eprintln!("agentbox: honeypot canary read: {path}");
+                    let _ = std::io::stderr().flush();
+                }
                 Event::Denied { .. } => {}
                 Event::Exited { .. } => {}
             }
@@ -275,14 +284,17 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
             eprintln!("agentbox: {err}");
             let _ = std::io::stderr().flush();
             drop(tx);
-            let _ = consumer.await;
             drop(prepared);
+            let _ = consumer.await;
             return 125;
         }
     };
     drop(tx);
-    let _ = consumer.await;
+    // Drop the prepared run (and its mounted filtered view) before awaiting
+    // the consumer: the view's daemon thread holds an event sender clone, so
+    // the channel only closes once the view is gone.
     drop(prepared);
+    let _ = consumer.await;
     setup::exit_code(&outcome)
 }
 

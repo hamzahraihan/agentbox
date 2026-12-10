@@ -150,6 +150,10 @@ pub struct Policy {
     pub hide_mnt: bool,
     /// Whether the Landlock helper installs a seccomp denylist before `exec`.
     pub seccomp: bool,
+    /// Whether honeypot canary reads are reported through the filtered view.
+    pub canaries: bool,
+    /// Normalized project-relative paths monitored as canaries.
+    pub canary_paths: Vec<PathBuf>,
     /// Canonicalized system paths added read-only by presets or stacks.
     pub read_paths: Vec<PathBuf>,
     /// Effective proxy allowlist from presets, stacks and config.
@@ -263,6 +267,31 @@ impl Policy {
             }
         }
 
+        let mut canary_paths = Vec::new();
+        for candidate in &settings.canary_paths {
+            let raw = PathBuf::from(candidate);
+            let mut normalized = PathBuf::new();
+            for component in raw.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(part) => normalized.push(part),
+                    _ => {
+                        return Err(CoreError::ProjectRootRefused(format!(
+                            "canary path must be relative to the project: {candidate}"
+                        )));
+                    }
+                }
+            }
+            if normalized.as_os_str().is_empty() {
+                return Err(CoreError::ProjectRootRefused(format!(
+                    "canary path must name a file in the project: {candidate}"
+                )));
+            }
+            if !canary_paths.contains(&normalized) {
+                canary_paths.push(normalized);
+            }
+        }
+
         let sandbox_home = std::env::temp_dir().join(format!(
             "agentbox-home-{}-{}",
             std::process::id(),
@@ -281,6 +310,8 @@ impl Policy {
             view_is_fuse: false,
             hide_mnt,
             seccomp: settings.seccomp,
+            canaries: settings.canaries,
+            canary_paths,
             read_paths,
             hosts: settings.hosts.clone(),
             memory_limit: settings.memory_limit,

@@ -397,6 +397,14 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                         eprintln!("agentbox: {err}");
                     }
                 }
+                Some(Event::CanaryRead { path }) => {
+                    let kind = format!("canary read: {path}");
+                    app.live.push(kind.clone());
+                    app.violations.push(kind.clone());
+                    if let Err(err) = violations::append(&kind, &project) {
+                        eprintln!("agentbox: {err}");
+                    }
+                }
                 Some(Event::Denied { path, kind, policy_change }) => {
                     if let Err(err) = kill_current_run() {
                         eprintln!("agentbox: {err}");
@@ -525,6 +533,11 @@ pub async fn attach(project: Option<PathBuf>, run: Option<String>) -> i32 {
                     app.output.push_str(&strip_escapes(&text));
                 }
                 Event::LimitHit { kind } => {
+                    app.live.push(kind.clone());
+                    app.violations.push(kind);
+                }
+                Event::CanaryRead { path } => {
+                    let kind = format!("canary read: {path}");
                     app.live.push(kind.clone());
                     app.violations.push(kind);
                 }

@@ -102,6 +102,13 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
                     eprintln!("agentbox: {err}");
                 }
             }
+            if let Event::CanaryRead { path } = &event {
+                if let Err(err) =
+                    violations::append(&format!("canary read: {path}"), &writer_project)
+                {
+                    eprintln!("agentbox: {err}");
+                }
+            }
             journal::append_line(&mut file, &EventEnvelope::new(event))?;
         }
         Ok::<(), String>(())
