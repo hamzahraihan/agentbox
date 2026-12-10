@@ -132,7 +132,7 @@ These are the parts that translate to a lightweight design.
 - Windows-native backend (Job Objects + AppContainer) behind the same
   `Backend` trait.
 - Optional "paranoid mode" with a microVM backend (deferred: QEMU-KVM and
-  Firecracker both measure ~42x a strict run on the nested-virt dev host;
+  Firecracker both measure ~59x a strict run on the nested-virt dev host;
   ADR 0024).
 
 ## Non-goals (deliberately not copied from Docker Sandboxes)
