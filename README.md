@@ -320,7 +320,12 @@ and pass a script when a task has several steps.
 - **The project folder is the only durable place.** The sandbox `HOME` is a
   fresh temporary directory that is deleted with the Run, and `/tmp` is a
   private tmpfs. An agent login, cache or config written inside either does not
-survive; keep such state in the project, or supply it per Run with `--home-dir`/`--writable-path` (both caller-owned and kept; contents under `--writable-path` are not snapshotted or restored by `undo`). With `--home-dir <dir>` the sandbox `HOME` instead lives in that caller-owned directory — created if missing and never deleted by agentbox — so logins and caches persist across Runs; it is CLI-only and cannot be set from Policy.
+  survive; keep such state in the project, or supply it per Run with
+  `--home-dir`/`--writable-path` (both caller-owned and kept; contents under
+  `--writable-path` are not snapshotted or restored by `undo`). With
+  `--home-dir <dir>` the sandbox `HOME` instead lives in that caller-owned
+  directory — created if missing and never deleted by agentbox — so logins and
+  caches persist across Runs; it is CLI-only and cannot be set from Policy.
 - **Presets add reads and hosts, never credentials or writes.** `--agent` and
   `--stack` only name paths and hostnames. Credentials come from the
   [credential proxy](#credential-proxy) or the [MCP bridge](#delegating-from-a-host-agent),
