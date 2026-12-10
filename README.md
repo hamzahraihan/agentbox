@@ -1017,7 +1017,7 @@ Run-wide CPU budget, the seccomp denylist, the sandboxed OpenCode MCP bridge,
 a credential-free `--net proxy` hostname filter, and the watchdog parent-PID
 fix; v0.4.0 adds `--home-dir` for a persistent caller-owned
 sandbox `HOME`, honeypot canary reporting from the filtered view with
-`--canary-stop`, and the Landlock filtered-view working-directory fix.
+`--canary-stop`, and the Landlock filtered-view working-directory fix; v0.5.0 adds `--writable-path` for caller-owned directories bound writable at their real absolute paths across Runs, refusing broad roots after canonicalization.
 
 Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
 
