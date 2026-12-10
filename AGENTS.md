@@ -189,6 +189,10 @@ cargo run -p agentbox-cli -- doctor
    read-only system paths, network off, scrubbed environment.
 2. **Environment:** the child starts empty plus an allowlist (`PATH`, `HOME`
    pointing at a sandbox dir, `LANG`, `TERM`). API keys are never inherited.
+   `--home-dir <dir>` (CLI-only — no Policy file can set it, so a project
+   Policy cannot redirect `HOME`) may point `HOME` at a caller-owned directory
+   created if missing and never deleted by agentbox; the default stays a fresh
+   sandbox dir per Run.
 3. **Paths:** canonicalize (resolve symlinks) before adding any path to a
    policy. Refuse a project root of `/` or the user's home directory itself.
 4. **Policy file protection:** the sandboxed process must not be able to
@@ -243,6 +247,9 @@ agentbox learn --project <dir>
 ```
 
 - The child's stdout goes to stdout. agentbox's own messages go to stderr.
+- `--home-dir <dir>` is accepted by `run`, `tui`, and `daemon` (shared
+  `RunFlags`); it is CLI-only and has no config-file key, so Policy cannot set
+  it (§8.2).
 - `--json` emits one JSON event per line with a `version` field. Treat the
   schema as a public API.
 - Exit codes: the child's own code is passed through, `124` timeout, `123`

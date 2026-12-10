@@ -184,7 +184,8 @@ flowchart LR
 
 Everything the child writes outside `<project>` — `/tmp`, `$HOME`, the masked
 secret directories — is a private tmpfs or an empty mount, and disappears when
-the Run ends.
+the Run ends. The exception is `--home-dir` (see [Flags](#run-and-tui-flags)):
+a caller-owned directory that stays as the sandbox `HOME` across Runs.
 
 ### The process stack
 
@@ -319,7 +320,10 @@ and pass a script when a task has several steps.
 - **The project folder is the only durable place.** The sandbox `HOME` is a
   fresh temporary directory that is deleted with the Run, and `/tmp` is a
   private tmpfs. An agent login, cache or config written inside either does not
-  survive; keep such state in the project, or supply it per Run.
+  survive; keep such state in the project, or supply it per Run. With
+  `--home-dir <dir>` the sandbox `HOME` instead lives in that caller-owned
+  directory — created if missing and never deleted by agentbox — so logins and
+  caches persist across Runs; it is CLI-only and cannot be set from Policy.
 - **Presets add reads and hosts, never credentials or writes.** `--agent` and
   `--stack` only name paths and hostnames. Credentials come from the
   [credential proxy](#credential-proxy) or the [MCP bridge](#delegating-from-a-host-agent),
@@ -334,7 +338,7 @@ and pass a script when a task has several steps.
 | Common mistake | What happens instead |
 |---|---|
 | Project under `/mnt/c` | slow, and Landlock and bubblewrap behave differently there; keep it under `~/projects/...` |
-| Expecting an agent login or cache to persist | the sandbox `HOME` is deleted with the Run |
+| Expecting an agent login or cache to persist | the sandbox `HOME` is deleted with the Run; pass `--home-dir <dir>` to keep it across Runs |
 | Building into `/tmp` or putting worktrees there | bubblewrap's private `/tmp` hides `agentbox-landlock`, so the Run fails closed with exit 125; use `/var/tmp` |
 | Reaching for `--net on` to "make it work" | the whole Run loses its network guarantee; name the hosts in `--net proxy` or use `--net install` |
 | Copying only the `agentbox` binary | a `strict` Run refuses with exit 125; install both binaries together |
@@ -349,6 +353,7 @@ Failures that come from the host rather than the command are in
 |---|---|---|
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--overlay` | off | Run against a plain copy of the project folder; the live project folder is unchanged |
+| `--home-dir <dir>` | fresh temporary home per Run | Keep the sandbox `HOME` at this directory across Runs; created if missing and never deleted by agentbox; settable on the command line only, not from Policy (also accepted by `daemon` and `tui`) |
 | `--agent <name>` | none | Apply a built-in agent preset; see [Presets and stack templates](#presets-and-stack-templates) |
 | `--stack <name>` | none | Apply a built-in stack template; see [Presets and stack templates](#presets-and-stack-templates) |
 | `--net <off\|on\|install\|proxy>` | `off` | Network namespace is isolated by default; `on` gives full host access; `install` allows only fixed package-registry hosts through an enforcing proxy; `proxy` applies a configurable hostname allow/denylist and injects credentials through the sole-route proxy |
@@ -527,9 +532,11 @@ config file; it requires bubblewrap and fails closed without it. See
 [Credential proxy](#credential-proxy).
 
 **Filesystem.** Read-only root; the canonicalized project folder is writable
-and is the only directory that outlives the Run. A sandbox-local `HOME` is
-writable but is a fresh temporary directory created for the Run and deleted
-afterwards, and `/tmp` is a private tmpfs. `.git/hooks`,
+and outlives the Run (as does a `--home-dir` directory when one is given). A
+sandbox-local `HOME` is writable but is a fresh temporary directory created for
+the Run and deleted afterwards — unless `--home-dir` names a caller-owned
+directory, which is created if missing and never deleted — and `/tmp` is a
+private tmpfs. `.git/hooks`,
 `.git/config`, `.vscode/`, `.envrc` and `.github/workflows/` stay read-only
 inside the project. `.env*` entries are invisible through a FUSE passthrough
 view: open, stat and directory listing all fail for them, while ordinary reads
@@ -538,7 +545,8 @@ cannot be mounted. Under WSL, `/mnt/*` is hidden. A project containing a hard
 link is refused, because a hard link inside the project can alias a file outside
 it and a write through the link would escape.
 
-**Environment.** Empty, then `PATH`, a sandbox-local `HOME`, `LANG` and `TERM`.
+**Environment.** Empty, then `PATH`, a sandbox-local `HOME` (`--home-dir`
+overrides it), `LANG` and `TERM`.
 Inherited API keys are not passed through.
 
 **Layers.** A strict Run applies bubblewrap outside and Landlock inside: the
