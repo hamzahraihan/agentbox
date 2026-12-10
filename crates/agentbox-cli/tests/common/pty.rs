@@ -261,6 +261,15 @@ impl Session {
             .expect("write key to pseudo-terminal");
     }
 
+    /// The recorded command's exit code once it has exited (`script -e`
+    /// forwards it), for tests asserting the TUI's own exit status.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        self.child
+            .try_wait()
+            .expect("poll script")
+            .and_then(|status| status.code())
+    }
+
     pub fn wait_exit(&mut self) -> bool {
         let deadline = Instant::now() + PTY_DEADLINE;
         loop {

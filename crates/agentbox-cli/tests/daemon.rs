@@ -231,3 +231,51 @@ fn supervisor_appends_one_violation_record_per_limit_hit() {
         "one limit hit must be logged exactly once: {dir:?}"
     );
 }
+
+/// ADR 0027 on the daemon path (issue #41): the supervisor's journal writer
+/// signals the stop, so a `--canary-stop` Run ends at the first canary read
+/// with exit code 123 in its status, exactly one `canary_read` in the
+/// journal, no `limit_hit`, and the child's post-read marker never written.
+/// If the writer's signal is lost, the sleep finishes and the marker appears.
+#[test]
+fn daemon_canary_stop_terminates_the_run_without_a_limit_hit() {
+    let fixture = Fixture::new();
+    let token = unique_token("CANARYSTOP");
+    let survived = fixture.path("survived.txt");
+    let script = format!(
+        "cat prod-db-password.txt > /dev/null; sleep 8; echo survived > {survived}",
+        survived = sh_quote(&survived),
+    );
+    let (_id, dir, _guard) =
+        started_daemon(&fixture, &token, &["--canary-stop"], &["sh", "-c", &script]);
+
+    assert!(
+        poll_until_with(STARTUP_DEADLINE, || status(&dir).and_then(|value| value
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned))
+            == Some("exited".to_string())),
+        "the stopped daemon Run must publish an exited status"
+    );
+    let value = status(&dir).expect("status file");
+    assert_eq!(
+        value.get("exit_code").and_then(|code| code.as_i64()),
+        Some(123),
+        "a canary-stopped daemon Run records exit code 123: {value}"
+    );
+    assert!(
+        !survived.exists(),
+        "post-read commands must never run after a canary stop"
+    );
+    let journal = events(&dir);
+    let reported: Vec<&str> = journal
+        .iter()
+        .filter_map(|event| event.get("type").and_then(|t| t.as_str()))
+        .filter(|t| *t == "canary_read" || *t == "limit_hit")
+        .collect();
+    assert_eq!(
+        reported,
+        vec!["canary_read"],
+        "the journal records the canary read once and no limit hit"
+    );
+}
