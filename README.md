@@ -931,24 +931,24 @@ The cases and what dominates each:
   serializing each event and the pipe back to the harness. Every emitted line is
   parsed and checked for `version: 1`, so the count reflects real events.
 
-Measured on 2026-11-30 with WSL2 Ubuntu 24.04, Linux 6.18.58.1, cargo 1.100.0,
+Measured on 2026-12-10 with WSL2 Ubuntu 24.04, Linux 6.18.58.1, cargo 1.100.0,
 rustc 1.100.0 and bubblewrap 0.9.0. Each case ran one discarded warm-up and
 seven measured runs; the harness exited 0.
 
 | Case | Min | Median | Max | Aggregate |
 |---|---|---|---|---|
-| strict run, empty project | 80.5 ms | 116.4 ms | 589.2 ms | 5 runs/s |
-| landlock run, empty project | 45.9 ms | 64.9 ms | 92.2 ms | 15 runs/s |
-| strict run, 64-file tree | 84.7 ms | 114.8 ms | 141.0 ms | 9 runs/s |
-| json events, 20000 lines | 281.5 ms | 331.1 ms | 375.3 ms | 60,670 events/s |
+| strict run, empty project | 64.7 ms | 83.7 ms | 157.5 ms | 10 runs/s |
+| landlock run, empty project | 44.1 ms | 52.0 ms | 62.2 ms | 19 runs/s |
+| strict run, 64-file tree | 68.2 ms | 87.8 ms | 144.4 ms | 11 runs/s |
+| json events, 20000 lines | 259.8 ms | 290.1 ms | 393.6 ms | 64,559 events/s |
 
-The medians show a full strict run starting in roughly one tenth of a second on
-this host and about 52 ms less than the Landlock-only path, which is the
+The medians show a full strict run starting in under a tenth of a second on
+this host, about 32 ms more than the Landlock-only path, which is the
 observable cost of the bubblewrap layer. The strict empty-project max is an
 outlier; use the median. These numbers are wall-clock and machine-dependent;
 treat them as a repeatable baseline for spotting regressions, not as pass/fail
 thresholds. The raw measurement record is kept outside the repository at
-`/var/tmp/agentbox-issue15-bench.txt` for this release run.
+`/var/tmp/agentbox-bench-2026-12-10.txt`.
 
 ## For the internals
 
