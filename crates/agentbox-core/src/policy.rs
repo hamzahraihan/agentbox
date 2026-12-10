@@ -122,7 +122,7 @@ pub enum NetworkMode {
 /// Execution policy: where to run, what network mode, and how long to wait.
 #[derive(Debug)]
 pub struct Policy {
-    /// Canonicalized project directory, the only writable root in the sandbox.
+    /// Canonicalized project directory, the primary writable root in the sandbox.
     pub project: PathBuf,
     /// Whether network access is permitted.
     pub network: NetworkMode,
@@ -163,6 +163,11 @@ pub struct Policy {
     pub canary_stop: bool,
     /// Canonicalized system paths added read-only by presets or stacks.
     pub read_paths: Vec<PathBuf>,
+    /// Caller-supplied extra writable roots (`--writable-path`), bound
+    /// writable at their real absolute paths. Created if missing by
+    /// [`Policy::new`] and never deleted: caller-owned state, like a
+    /// supplied `--home-dir`.
+    pub writable_paths: Vec<PathBuf>,
     /// Effective proxy allowlist from presets, stacks and config.
     pub hosts: Vec<String>,
     /// Maximum virtual memory in bytes (RLIMIT_AS).
@@ -275,6 +280,33 @@ impl Policy {
             }
         }
 
+        let mut writable_paths = Vec::new();
+        for candidate in &settings.writable_paths {
+            if candidate.as_os_str() == "/" {
+                return Err(CoreError::ProjectRootRefused(
+                    "writable path must not be the filesystem root".into(),
+                ));
+            }
+            std::fs::create_dir_all(candidate).map_err(|err| {
+                CoreError::ProjectRootRefused(format!(
+                    "cannot create writable path {}: {err}",
+                    candidate.display()
+                ))
+            })?;
+            let canonical = candidate.canonicalize().map_err(|err| {
+                CoreError::ProjectRootRefused(format!(
+                    "cannot canonicalize writable path {}: {err}",
+                    candidate.display()
+                ))
+            })?;
+            if canonical == project {
+                continue;
+            }
+            if !writable_paths.contains(&canonical) {
+                writable_paths.push(canonical);
+            }
+        }
+
         let mut canary_paths = Vec::new();
         for candidate in &settings.canary_paths {
             let raw = PathBuf::from(candidate);
@@ -329,6 +361,7 @@ impl Policy {
             canary_paths,
             canary_stop: settings.canary_stop,
             read_paths,
+            writable_paths,
             hosts: settings.hosts.clone(),
             memory_limit: settings.memory_limit,
             cpu_limit: settings.cpu_limit,

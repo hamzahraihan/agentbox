@@ -69,6 +69,11 @@ pub struct RunFlags {
     /// and is never deleted by agentbox.
     #[arg(long, value_name = "DIR")]
     pub home_dir: Option<PathBuf>,
+    /// Make this directory writable inside the sandbox at its real
+    /// absolute path, in addition to the project. Repeatable. The
+    /// directory is created if missing and is never deleted by agentbox.
+    #[arg(long, value_name = "DIR")]
+    pub writable_path: Vec<PathBuf>,
     #[arg(long)]
     pub json: bool,
 }
@@ -165,6 +170,18 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         ),
         other => other.clone(),
     };
+    let mut writable_paths = Vec::new();
+    for path in &flags.writable_path {
+        writable_paths.push(if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|err| {
+                    format!("cannot resolve --writable-path against the current directory: {err}")
+                })?
+                .join(path)
+        });
+    }
     let overrides = CliOverrides {
         net: flags.net.clone(),
         timeout: flags.timeout,
@@ -185,6 +202,7 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         agent: flags.agent.clone(),
         stack: flags.stack.clone(),
         sandbox_home,
+        writable_paths,
     };
     let (settings, notices) =
         resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;
