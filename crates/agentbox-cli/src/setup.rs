@@ -64,6 +64,11 @@ pub struct RunFlags {
     pub agent: Option<String>,
     #[arg(long, value_name = "NAME")]
     pub stack: Option<String>,
+    /// Keep the sandbox HOME at this directory across runs instead of a
+    /// fresh temporary home per run. The directory is created if missing
+    /// and is never deleted by agentbox.
+    #[arg(long, value_name = "DIR")]
+    pub home_dir: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
 }
@@ -148,6 +153,18 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
     } else {
         None
     };
+    // The backend bind-mounts this path and exports it as HOME, so it must
+    // be absolute even though the directory may not exist yet.
+    let sandbox_home = match &flags.home_dir {
+        Some(path) if !path.is_absolute() => Some(
+            std::env::current_dir()
+                .map_err(|err| {
+                    format!("cannot resolve --home-dir against the current directory: {err}")
+                })?
+                .join(path),
+        ),
+        other => other.clone(),
+    };
     let overrides = CliOverrides {
         net: flags.net.clone(),
         timeout: flags.timeout,
@@ -167,6 +184,7 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         max_processes_spawned: flags.max_processes_spawned,
         agent: flags.agent.clone(),
         stack: flags.stack.clone(),
+        sandbox_home,
     };
     let (settings, notices) =
         resolve(&project, flags.config.as_deref(), &overrides).map_err(|err| err.to_string())?;

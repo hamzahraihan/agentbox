@@ -130,12 +130,17 @@ pub struct Policy {
     pub proxy: ProxySettings,
     /// Optional timeout for the sandboxed process.
     pub timeout: Option<Duration>,
-    /// Path of the temporary home mounted as `HOME` inside the sandbox.
-    /// Computed by [`Policy::new`], created by [`Policy::activate_sandbox_home`]
-    /// before the Run, and removed when the policy is dropped.
+    /// Path of the home mounted as `HOME` inside the sandbox. Computed by
+    /// [`Policy::new`], created by [`Policy::activate_sandbox_home`] before
+    /// the Run, and removed when the policy is dropped only when agentbox
+    /// allocated it; a caller-supplied `--home-dir` is kept.
     pub sandbox_home: PathBuf,
     /// Whether `sandbox_home` was created and therefore needs cleanup on drop.
     sandbox_home_active: bool,
+    /// Whether this temporary home was allocated by agentbox and must be
+    /// removed on drop. False when the caller supplied `--home-dir`, whose
+    /// contents are meant to survive the Run.
+    sandbox_home_owned: bool,
     /// Existing project paths that must stay read-only.
     pub protected: Vec<PathBuf>,
     /// Filtered project view mounted over the project path, when in use.
@@ -232,9 +237,10 @@ pub fn validate_project_root(project: &Path) -> Result<(), CoreError> {
 
 impl Policy {
     /// Build a policy for *project*, canonicalizing the path and computing the
-    /// path of a fresh temporary sandbox home under the system temp directory.
-    /// The directory is not created yet: call [`Policy::activate_sandbox_home`]
-    /// before handing the policy to a backend.
+    /// sandbox home: the caller-supplied `--home-dir` when set, otherwise a
+    /// fresh temporary home under the system temp directory. The directory is
+    /// not created yet: call [`Policy::activate_sandbox_home`] before handing
+    /// the policy to a backend.
     ///
     /// Fails with [`CoreError::ProjectRootRefused`] when *project* cannot be
     /// canonicalized, resolves to `/`, to the user's home, to an ancestor of
@@ -294,11 +300,17 @@ impl Policy {
             }
         }
 
-        let sandbox_home = std::env::temp_dir().join(format!(
-            "agentbox-home-{}-{}",
-            std::process::id(),
-            nanos_since_epoch()
-        ));
+        let (sandbox_home, sandbox_home_owned) = match &settings.sandbox_home {
+            Some(path) => (path.clone(), false),
+            None => (
+                std::env::temp_dir().join(format!(
+                    "agentbox-home-{}-{}",
+                    std::process::id(),
+                    nanos_since_epoch()
+                )),
+                true,
+            ),
+        };
 
         Ok(Policy {
             project,
@@ -307,6 +319,7 @@ impl Policy {
             timeout: settings.timeout,
             sandbox_home,
             sandbox_home_active: false,
+            sandbox_home_owned,
             protected,
             project_view: None,
             view_is_fuse: false,
@@ -330,9 +343,10 @@ impl Policy {
     /// Create the temporary sandbox home computed by [`Policy::new`].
     ///
     /// Must be called before the policy is handed to a backend, which mounts
-    /// this directory as `HOME`. Repeated calls are harmless. The directory is
-    /// removed when the policy is dropped. Fails with [`CoreError::SandboxHome`]
-    /// when the directory cannot be created.
+    /// this directory as `HOME`. Repeated calls are harmless. An
+    /// agentbox-allocated directory is removed when the policy is dropped; a
+    /// caller-supplied `--home-dir` is kept. Fails with
+    /// [`CoreError::SandboxHome`] when the directory cannot be created.
     pub fn activate_sandbox_home(&mut self) -> Result<(), CoreError> {
         if self.sandbox_home_active {
             return Ok(());
@@ -345,7 +359,7 @@ impl Policy {
 
 impl Drop for Policy {
     fn drop(&mut self) {
-        if !self.sandbox_home_active {
+        if !self.sandbox_home_active || !self.sandbox_home_owned {
             return;
         }
         if let Err(err) = std::fs::remove_dir_all(&self.sandbox_home) {

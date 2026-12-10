@@ -123,6 +123,10 @@ pub struct Settings {
     pub max_files_changed: Option<u64>,
     /// Soft budget for concurrent sandbox processes.
     pub max_processes_spawned: Option<u64>,
+    /// Sandbox HOME supplied with `--home-dir`, when given. CLI-only: the
+    /// config file cannot set it, so a project-local policy file cannot
+    /// redirect the child's HOME. `None` means a fresh temporary home.
+    pub sandbox_home: Option<PathBuf>,
 }
 
 /// Values read from the TOML file. Unset keys keep the built-in default.
@@ -205,6 +209,8 @@ pub struct CliOverrides {
     pub agent: Option<String>,
     /// Value of `--stack`, when present.
     pub stack: Option<String>,
+    /// Value of `--home-dir`, when present.
+    pub sandbox_home: Option<PathBuf>,
 }
 
 /// Resolve [`Settings`] and return notices describing every default that was
@@ -329,6 +335,9 @@ pub fn resolve(
     let canaries = overrides.canaries.or(file.canaries).unwrap_or(true);
     let canary_paths = file.canary_paths.clone().unwrap_or_default();
     let canary_stop = overrides.canary_stop.or(file.canary_stop).unwrap_or(false);
+    // CLI-only by design: no config-file key feeds this, so a policy file
+    // placed near a project cannot redirect the child's HOME.
+    let sandbox_home = overrides.sandbox_home.clone();
 
     let hosts = proxy.allow.clone();
     let mut notices = Vec::new();
@@ -406,6 +415,7 @@ pub fn resolve(
             output_size_limit,
             max_files_changed,
             max_processes_spawned,
+            sandbox_home,
         },
         notices,
     ))
