@@ -1,4 +1,4 @@
-# A microVM paranoid mode is deferred; KVM and Firecracker boot on this host measure ~42x a strict run
+# A microVM paranoid mode is deferred; KVM and Firecracker boot on this host measure ~59x a strict run
 
 Issue #32 asked whether an optional microVM backend ("paranoid mode" in
 `ROADMAP.md` P3) is worth scoping, testing first whether the environment
@@ -110,6 +110,16 @@ the medians remain comparable.
 Verdict: the minimal-VMM trigger is discharged unfavourably on this host.
 Only a bare-metal (non-nested) timing could reopen the question; the
 deferral otherwise stands.
+
+## Baseline refresh (2026-12-10)
+
+The README benchmark baseline was re-measured on 2026-12-10 (strict
+empty-project median **83.7 ms**, down from the 116.4 ms cited above). The
+guest-side timings in this record are unchanged; only the denominator moved.
+Against the current baseline the ratios become ~59× (QEMU KVM 4,913 ms),
+~59× (Firecracker 4,972 ms) and ~62× (TCG 5,194 ms), and the fastest
+Firecracker run (2,464 ms) is ~29×. The deferral is unaffected — the gap
+widened.
 
 ## Recommendation
 

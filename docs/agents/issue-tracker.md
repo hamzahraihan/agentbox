@@ -24,6 +24,13 @@ File issues only into the user's own repo. Never file into `mattpocock/skills` (
 
 - **Watch a run to completion**: `gh run watch <run-id> --exit-status` blocks and returns the conclusive status in one call. Use it instead of repeated `gh run list` polls.
 
+## Releases
+
+- **Check the version is free first**: `git ls-remote --tags origin 'v*'` and `gh release list`. If the target tag or release already exists, another session may already be cutting it — stop and look before bumping (retro #4: two sessions cut v0.4.0 in parallel).
+- **Version spots**: `crates/agentbox-cli/Cargo.toml` and `crates/agentbox-core/Cargo.toml` (no workspace-shared version); `Cargo.lock` updates on the first build. Append the release-notes chain entry in `README.md`.
+- **Verify the push landed before tagging**: after pushing, confirm `git ls-remote origin main` equals your HEAD. A push that silently failed otherwise surfaces later as a 422 at `gh release create`.
+- **Tag and release**: `git tag vX.Y.Z`, push the tag, then `gh release create vX.Y.Z --title "agentbox vX.Y.Z" --notes-file <file>` (notes via file, as with comment bodies). Watch CI on the release commit.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
