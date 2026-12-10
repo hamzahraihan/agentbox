@@ -46,3 +46,7 @@ enforces.
   viewer must re-read mutable status instead of caching it at startup.
 - Ask before adding a dependency, changing an exit code, or changing the policy
   schema.
+- When adding an event-sender clone held by a long-lived thread (the FUSE
+  view daemon is the standing example), trace who drops the last clone:
+  nothing may await channel-close before dropping the holder, or teardown
+  deadlocks waiting for a sender that can never go away.

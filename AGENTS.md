@@ -211,6 +211,9 @@ rules. Interactive terminal behavior needs a committed PTY test; a disposable
 script outside the repository is evidence, not a regression guard.
 Clean up stray test processes by explicit PID (`pgrep -f … | grep -v $$`);
 `pkill -f <pattern>` also matches the invoking shell's own command line.
+Kill a PID list through xargs (`printf '%s\n' "$pids" | xargs -r kill -9`):
+zsh does not word-split unquoted `$pids`, so `kill $pids` silently signals
+nothing.
 
 ## 10. Code style
 

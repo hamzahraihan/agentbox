@@ -28,7 +28,9 @@ names_pattern='(^|/)\.env(\.|$)|(\.pem$|\.key$)|(^|/)id_rsa($|\.)|(^|/)\.npmrc$|
 diff=$(git diff "$base" "$head" -- ':(exclude,top)scripts/check-secrets.sh')
 added=$(git diff --name-only --diff-filter=A "$base" "$head" --)
 
-hits=$(printf '%s\n' "$diff" | grep -E "^\\+[^+].*($patterns)" || true)
+# Purpose-built honeypot canaries are fake by construction: a PRIVATE KEY
+# header line carrying the unique canary marker is not a credential.
+hits=$(printf '%s\n' "$diff" | grep -E "^\\+[^+].*($patterns)" | grep -vE 'BEGIN [A-Z ]*PRIVATE KEY.*agentbox-canary-fake-do-not-use|agentbox-canary-fake-do-not-use.*BEGIN [A-Z ]*PRIVATE KEY' || true)
 bad_names=$(printf '%s\n' "$added" | grep -Ei "$names_pattern" || true)
 
 if [ -n "$hits" ] || [ -n "$bad_names" ]; then
