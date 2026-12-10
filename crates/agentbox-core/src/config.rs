@@ -101,6 +101,8 @@ pub struct Settings {
     pub canaries: bool,
     /// Project-relative real paths monitored as developer-named canaries.
     pub canary_paths: Vec<String>,
+    /// Whether a canary read terminates the Run (ADR 0027).
+    pub canary_stop: bool,
     /// Read-only system paths added by the selected agent preset or stack
     /// template.
     pub read_paths: Vec<String>,
@@ -138,6 +140,7 @@ struct ConfigFile {
     seccomp: Option<bool>,
     canaries: Option<bool>,
     canary_paths: Option<Vec<String>>,
+    canary_stop: Option<bool>,
     memory_limit: Option<u64>,
     cpu_limit: Option<u64>,
     process_limit: Option<u64>,
@@ -182,6 +185,8 @@ pub struct CliOverrides {
     pub seccomp: Option<bool>,
     /// Whether `--no-canaries` was given.
     pub canaries: Option<bool>,
+    /// Whether `--canary-stop` was given.
+    pub canary_stop: Option<bool>,
     /// Value of `--memory-limit`, when present.
     pub memory_limit: Option<u64>,
     /// Value of `--cpu-limit`, when present.
@@ -323,6 +328,7 @@ pub fn resolve(
     let seccomp = overrides.seccomp.or(file.seccomp).unwrap_or(true);
     let canaries = overrides.canaries.or(file.canaries).unwrap_or(true);
     let canary_paths = file.canary_paths.clone().unwrap_or_default();
+    let canary_stop = overrides.canary_stop.or(file.canary_stop).unwrap_or(false);
 
     let hosts = proxy.allow.clone();
     let mut notices = Vec::new();
@@ -356,6 +362,12 @@ pub fn resolve(
     }
     if !canaries {
         notices.push("policy opt-out: honeypot canaries are disabled".to_string());
+        if canary_stop {
+            notices.push(
+                "policy opt-out: canary stop has no effect while honeypot canaries are disabled"
+                    .to_string(),
+            );
+        }
     }
     for (name, value) in [
         ("wall timeout", timeout.map(|d| d.as_secs())),
@@ -386,6 +398,7 @@ pub fn resolve(
             seccomp,
             canaries,
             canary_paths,
+            canary_stop,
             memory_limit,
             cpu_limit,
             process_limit,

@@ -37,6 +37,6 @@ pub use policy::{
     validate_project_root, wsl_detected_from, NetworkMode, Policy,
 };
 pub use presets::{preset, stack, Profile, PRESET_NAMES, STACK_NAMES};
-pub use runner::{run, RunOutcome};
+pub use runner::{run, RunControl, RunOutcome};
 pub use snapshot::{SnapshotMeta, SnapshotRequest};
 pub use suggestions::{Signal, Suggestion, SuggestionSource};
