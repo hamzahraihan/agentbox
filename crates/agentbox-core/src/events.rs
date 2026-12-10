@@ -39,6 +39,11 @@ pub enum Event {
         /// The Policy key an approval would loosen for one Run.
         policy_change: String,
     },
+    /// A honeypot canary was read through the filtered project view.
+    CanaryRead {
+        /// The canary path, relative to the project.
+        path: String,
+    },
     /// The sandboxed process exited.
     Exited {
         /// Exit code, if the process terminated normally.

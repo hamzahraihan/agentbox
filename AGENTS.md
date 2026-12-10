@@ -45,6 +45,14 @@ Two frontends share one core:
 - Reading host credential directories (`.ssh`, `.aws`, `.gnupg` and
   `.config/gh`) through the read-only root mount
   (`crates/agentbox-cli/tests/escape_secret.rs`).
+- Reading a honeypot canary: fake credential files presented only by the
+  filtered view, plus Policy-named real paths (`canary_paths`), report a
+  `canary_read` event once per path with no contents logged
+  (`crates/agentbox-cli/tests/canary.rs`). Reads are served and the Run
+  continues (alert-only,
+  [ADR 0026](docs/adr/0026-honeypot-canary-alerts.md)); runs without the
+  filtered view (overlay, `--allow-dotenv`) print a not-enforced notice, and
+  `--no-canaries` is an explicit, logged opt-out.
 - Runaway processes: fork bombs, infinite loops, memory or disk exhaustion
   (`crates/agentbox-cli/tests/limits.rs`; a hard `pids.max`, `memory.max` and
   Run-wide CPU budget from `cpu.stat` where the host delegates a cgroup v2

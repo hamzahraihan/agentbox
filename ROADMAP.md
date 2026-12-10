@@ -115,7 +115,7 @@ These are the parts that translate to a lightweight design.
 | Learning mode (done in #14) | Read-only suggestions from observable events and bundled Preset/Stack data; no silent-denial inference | M |
 | Violation log + TUI dashboard (done) | Live feed of observable limit hits and a TUI dashboard | M |
 | Allow-once with confirmed restart (done) | TUI approval names the one-Run Policy change and warns about repeated side effects; Landlock cannot be loosened after start | S |
-| Honeypot canaries (deferred in #1) | Fake `.env` or SSH key inside the sandbox; any read raises an alert. Deferred until reliable read detection exists | M |
+| Honeypot canaries (done in #37) | Fake credential files presented only by the filtered view, plus Policy-named real `canary_paths`; any read raises an alert-only `canary_read` event (once per path, no contents logged) | M |
 | Output sanitization (done) | Strip terminal escape sequences from child output before display | S |
 | Daemon mode + `attach` (done in #13) | `daemon` starts a supervised Run that survives CLI exit; `attach` replays and tails its journal; `stop` kills the whole tree | L |
 

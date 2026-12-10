@@ -97,6 +97,10 @@ pub struct Settings {
     pub allow_mnt: bool,
     /// Whether the Landlock helper installs a seccomp denylist before `exec`.
     pub seccomp: bool,
+    /// Whether honeypot canary reads are reported through the filtered view.
+    pub canaries: bool,
+    /// Project-relative real paths monitored as developer-named canaries.
+    pub canary_paths: Vec<String>,
     /// Read-only system paths added by the selected agent preset or stack
     /// template.
     pub read_paths: Vec<String>,
@@ -132,6 +136,8 @@ struct ConfigFile {
     allow_dotenv: Option<bool>,
     allow_mnt: Option<bool>,
     seccomp: Option<bool>,
+    canaries: Option<bool>,
+    canary_paths: Option<Vec<String>>,
     memory_limit: Option<u64>,
     cpu_limit: Option<u64>,
     process_limit: Option<u64>,
@@ -174,6 +180,8 @@ pub struct CliOverrides {
     pub allow_mnt: Option<bool>,
     /// Whether `--no-seccomp` was given.
     pub seccomp: Option<bool>,
+    /// Whether `--no-canaries` was given.
+    pub canaries: Option<bool>,
     /// Value of `--memory-limit`, when present.
     pub memory_limit: Option<u64>,
     /// Value of `--cpu-limit`, when present.
@@ -313,6 +321,8 @@ pub fn resolve(
         .unwrap_or(false);
     let allow_mnt = overrides.allow_mnt.or(file.allow_mnt).unwrap_or(false);
     let seccomp = overrides.seccomp.or(file.seccomp).unwrap_or(true);
+    let canaries = overrides.canaries.or(file.canaries).unwrap_or(true);
+    let canary_paths = file.canary_paths.clone().unwrap_or_default();
 
     let hosts = proxy.allow.clone();
     let mut notices = Vec::new();
@@ -344,6 +354,9 @@ pub fn resolve(
     if !seccomp {
         notices.push("policy opt-out: seccomp denylist is disabled".to_string());
     }
+    if !canaries {
+        notices.push("policy opt-out: honeypot canaries are disabled".to_string());
+    }
     for (name, value) in [
         ("wall timeout", timeout.map(|d| d.as_secs())),
         ("memory limit", memory_limit),
@@ -371,6 +384,8 @@ pub fn resolve(
             allow_dotenv,
             allow_mnt,
             seccomp,
+            canaries,
+            canary_paths,
             memory_limit,
             cpu_limit,
             process_limit,

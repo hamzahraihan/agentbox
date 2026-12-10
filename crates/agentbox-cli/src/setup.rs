@@ -38,6 +38,9 @@ pub struct RunFlags {
     /// Disable the seccomp denylist; dangerous syscalls stay callable.
     #[arg(long)]
     pub no_seccomp: bool,
+    /// Disable honeypot canary read reporting in the filtered view.
+    #[arg(long)]
+    pub no_canaries: bool,
     #[arg(long)]
     pub overlay: bool,
     #[arg(long, value_name = "BYTES")]
@@ -150,6 +153,7 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         allow_dotenv: flags.allow_dotenv.then_some(true),
         allow_mnt: flags.allow_mnt.then_some(true),
         seccomp: flags.no_seccomp.then_some(false),
+        canaries: flags.no_canaries.then_some(false),
         memory_limit: flags.memory_limit,
         cpu_limit: flags.cpu_limit,
         process_limit: flags.process_limit,
@@ -337,6 +341,13 @@ pub fn prepare(
             "not enforced: private /tmp and network namespaces".to_string(),
         );
     }
+    if policy.canaries && !hide_dotenv {
+        announce(
+            &mut notices,
+            &progress,
+            "not enforced: honeypot canaries (no filtered project view)".to_string(),
+        );
+    }
     std::io::stderr().flush().ok();
 
     if let Some(run_dir) = overlay_run_dir {
@@ -379,7 +390,15 @@ pub fn prepare(
             format!("cannot start filtered view watchdog: {err}")
         })?;
         let mounted = match events {
-            Some(sender) => fuse_view::mount_with_events(&policy.project, &mountpoint, sender),
+            Some(sender) => fuse_view::mount_with_events(
+                &policy.project,
+                &mountpoint,
+                sender,
+                fuse_view::CanaryConfig {
+                    enabled: policy.canaries,
+                    paths: policy.canary_paths.clone(),
+                },
+            ),
             None => fuse_view::mount(&policy.project, &mountpoint),
         };
         match mounted {
