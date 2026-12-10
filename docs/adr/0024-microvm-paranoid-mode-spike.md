@@ -1,17 +1,19 @@
-# A microVM paranoid mode is deferred; KVM boot on this host measures ~42x a strict run
+# A microVM paranoid mode is deferred; KVM and Firecracker boot on this host measure ~42x a strict run
 
 Issue #32 asked whether an optional microVM backend ("paranoid mode" in
 `ROADMAP.md` P3) is worth scoping, testing first whether the environment
 supports KVM at all. A throwaway spike on the primary dev host (WSL2, kernel
 `6.18.58.1-microsoft-standard-WSL2`) booted a minimal guest and measured it —
 under emulation (2026-12-09) and, after the maintainer granted the dev user
-`/dev/kvm` access, under KVM (2026-12-10). This ADR records the evidence and
-recommends **deferring** adoption: the deciding number (KVM boot time) is now
-measured and unfavourable on this host, and no current requirement in the
+`/dev/kvm` access, under KVM (2026-12-10); a minimal-VMM follow-up (#44)
+measured Firecracker on the same host the same day. This ADR records the
+evidence and recommends **deferring** adoption: the deciding numbers
+(QEMU-KVM and Firecracker boot times) are measured and unfavourable here, and
+no current requirement in the
 threat model ([§3](../../AGENTS.md#3-threat-model)) demands a guest-kernel
 boundary. The raw spike record (serial logs, timings, staged artifacts) is
-kept outside the repository at `/var/tmp/agentbox-spike/`, like the benchmark
-record.
+kept outside the repository at `/var/tmp/agentbox-spike/` and
+`/var/tmp/agentbox-spike-firecracker/`, like the benchmark record.
 
 ## Context
 
@@ -57,8 +59,8 @@ The guest init wrote a proof file and powered off; QEMU exited 0.
   2.9–4.1 s) confirm the full QEMU device model is not the cause either.
   Two caveats bound the conclusion: this host is *nested* virtualization
   (WSL2's kernel under Hyper-V, hosting KVM as L2), where VM-exit costs
-  are atypical of bare metal; and a minimal VMM (Firecracker-class) was
-  not installed or measured. Against the 116.4 ms strict-run baseline,
+  are atypical of bare metal; and a minimal VMM (Firecracker-class) was not
+  measured in this phase (see the follow-up below). Against the 116.4 ms strict-run baseline,
   KVM here is still ~42× — before networking, project copying, or a real
   agent.
 - **Guest memory is coarse.** With `-m 512`, the guest kernel reports
@@ -81,17 +83,44 @@ The guest init wrote a proof file and powered off; QEMU exited 0.
   unless guest networking is deliberately constrained. The spike ran with
   `-nic none`.
 
+## Minimal-VMM follow-up (2026-12-10, #44)
+
+The first revisit trigger below asked for a Firecracker-class minimal-VMM
+measurement. Firecracker v1.18.0 (release binary, no install) booted the same
+staged kernel and initramfs initrd-only — no rootfs drive, minimal devices —
+at 1 vCPU / 512 MiB on this host, driven over its API socket
+(`/var/tmp/agentbox-spike-firecracker/measure-firecracker.py`). One endpoint
+difference from the QEMU runs: Firecracker has no ACPI poweroff, so the
+harness records wall time to the guest's done marker and terminates the
+process; in the QEMU logs the marker-to-powerdown delta is ~0.1–0.3 s, so
+the medians remain comparable.
+
+- **Firecracker boot-to-done median is 4,972 ms** (warm-up + seven runs:
+  sorted ms 2464, 3378, 4834, 4972, 4988, 5029, 5687; boot-marker median
+  4,862 ms) — within noise of QEMU KVM's 4,913 ms, and ~43× the 116.4 ms
+  strict-run baseline. The two fastest runs (2.4–3.4 s) came when the host
+  was quieter; even the best is ~21×.
+- The guest kernel reaches `/init` at 1.4–3.4 s guest time and VMM-side
+  setup is only ~60–85 ms, so the cost is the guest's own boot path plus
+  nested-virt exits — not device emulation. Removing QEMU's device model
+  (already probed here with `-machine microvm`) and removing the VMM's
+  devices entirely (Firecracker) land in the same place. A leaner guest
+  kernel configuration is a different lever and was not measured.
+
+Verdict: the minimal-VMM trigger is discharged unfavourably on this host.
+Only a bare-metal (non-nested) timing could reopen the question; the
+deferral otherwise stands.
+
 ## Recommendation
 
 Defer. Three reasons, in order:
 
-1. **The deciding number exists and is unfavourable on this host.** KVM
-   boot-to-completion measures 4,913 ms median versus the 116.4 ms
-   strict-run median (~42×), barely ahead of emulation, because the guest
+1. **The deciding numbers exist and are unfavourable on this host.** KVM
+   boot-to-completion measures 4,913 ms median and Firecracker 4,972 ms,
+   versus the 116.4 ms strict-run median (~42–43×), because the guest
    kernel's boot path dominates under nested virtualization. A paranoid
-   mode would need either bare-metal KVM timings or a minimal-VMM
-   measurement showing a materially different result before its latency
-   could compete.
+   mode would need bare-metal timings showing a materially different
+   result before its latency could compete.
 2. **No stated requirement needs a guest kernel.** §3 defends against
    accidental writes, prompt injection, secret leakage, dangerous syscalls
    and runaway processes, and explicitly does not defend against kernel
@@ -107,9 +136,10 @@ Defer. Three reasons, in order:
 
 Nothing changes: `ROADMAP.md` keeps paranoid mode as a P3 stretch item, the
 §2 non-goals stand, and `doctor` does not learn KVM checks. Revisit when any
-of these holds: bare-metal (non-nested) KVM timing, or a Firecracker-class
-minimal-VMM measurement, shows boot latency materially closer to the strict
-run than this host's nested result; a known host (Gauntlet, Antakarsa)
+of these holds: bare-metal (non-nested) timing — QEMU or a minimal VMM —
+shows boot latency materially closer to the strict run than this host's
+nested result (the nested minimal-VMM measurement is done and unfavourable,
+#44); a known host (Gauntlet, Antakarsa)
 requires a kernel boundary rather than Landlock + seccomp; or the Landlock
 ABI ceiling on supported kernels makes process-level isolation insufficient.
 Any future

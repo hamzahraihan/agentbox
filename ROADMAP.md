@@ -131,8 +131,9 @@ These are the parts that translate to a lightweight design.
   `memory.max` and the process cap via `pids.max`.
 - Windows-native backend (Job Objects + AppContainer) behind the same
   `Backend` trait.
-- Optional "paranoid mode" with a microVM backend (needs KVM, so test whether
-  your environment supports it before committing).
+- Optional "paranoid mode" with a microVM backend (deferred: QEMU-KVM and
+  Firecracker both measure ~42x a strict run on the nested-virt dev host;
+  ADR 0024).
 
 ## Non-goals (deliberately not copied from Docker Sandboxes)
 
