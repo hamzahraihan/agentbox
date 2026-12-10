@@ -9,7 +9,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,9 @@ pub struct RunOutcome {
     pub timed_out: bool,
     /// Whether the run was killed because a resource limit or budget was hit.
     pub limit_hit: bool,
+    /// Whether the run was terminated because a honeypot canary was read
+    /// and the operator asked for stop semantics (ADR 0027).
+    pub canary_stop: bool,
 }
 
 /// Shared state used by output accounting and budget guards.
@@ -93,6 +96,43 @@ impl MonitorState {
     }
 }
 
+/// External stop signal for a Run, owned by the frontend.
+///
+/// The frontend that consumes events calls [`RunControl::stop`] when it
+/// wants the Run terminated (a canary read under stop semantics, ADR 0027);
+/// the runner's killer task kills the child PID, exactly as it does for a
+/// resource limit. Core never decides on its own: with no caller signalling,
+/// a Run behaves exactly as before.
+#[derive(Clone, Default)]
+pub struct RunControl {
+    stop_requested: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl RunControl {
+    /// Create a fresh control handle with no stop requested.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request that the Run be terminated. Idempotent; later calls are no-ops.
+    pub fn stop(&self) {
+        if !self.stop_requested.swap(true, Ordering::SeqCst) {
+            // `notify_one` stores a permit when nobody is waiting yet, so a
+            // stop that lands before the killer task starts still wakes it.
+            self.notify.notify_one();
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    async fn stopped(&self) {
+        self.notify.notified().await;
+    }
+}
+
 /// Run *command* under *policy*, applying the layered plan in *plan*, and
 /// reporting to *events*. When *snapshot* is present, capture it before any
 /// child is spawned; a snapshot failure aborts the Run.
@@ -100,6 +140,7 @@ pub async fn run(
     policy: &Policy,
     command: &[String],
     events: UnboundedSender<Event>,
+    control: &RunControl,
     plan: &RunPlan,
     snapshot: Option<&SnapshotRequest>,
 ) -> Result<RunOutcome, CoreError> {
@@ -148,7 +189,7 @@ pub async fn run(
         )));
     }
 
-    let killer = spawn_killer(child_pid, state.clone());
+    let killer = spawn_killer(child_pid, state.clone(), control.clone());
     let budget = spawn_budget(
         &state,
         policy,
@@ -176,6 +217,12 @@ pub async fn run(
     drain(readers).await;
 
     let waited = waited?;
+    // A frontend-requested stop (ADR 0027) is attributed first: the signal
+    // was raised by an event the consumer already recorded, so reporting it
+    // as a limit would double-report one fact under the wrong kind.
+    if control.is_stopped() {
+        return Ok(report_canary_stop(&events));
+    }
     // A memory OOM can only be attributed after the child is reaped: the
     // kernel records the kill in `memory.events`, and the fresh cgroup starts
     // at zero. Check before the budget state so a kernel-capped Run is reported
@@ -195,13 +242,17 @@ pub async fn run(
     }
 }
 
-/// Spawn a task that kills the sandbox process tree when a limit is triggered.
+/// Spawn a task that kills the sandbox process tree when a limit is
+/// triggered or the frontend requests a stop (ADR 0027).
 ///
 /// Killing by PID avoids borrowing the `Child` while the main task waits on it.
 /// The isolation layers' `--die-with-parent` handling reaps the whole tree.
-fn spawn_killer(pid: Option<u32>, state: Arc<MonitorState>) -> JoinHandle<()> {
+fn spawn_killer(pid: Option<u32>, state: Arc<MonitorState>, control: RunControl) -> JoinHandle<()> {
     tokio::spawn(async move {
-        state.notify.notified().await;
+        tokio::select! {
+            _ = state.notify.notified() => {}
+            _ = control.stopped() => {}
+        }
         if let Some(pid) = pid {
             // SAFETY: pid came from Child::id() and kill only sends a signal.
             unsafe {
@@ -501,6 +552,7 @@ fn finish(status: std::process::ExitStatus, events: &UnboundedSender<Event>) -> 
         code,
         timed_out: false,
         limit_hit: false,
+        canary_stop: false,
     }
 }
 
@@ -533,6 +585,26 @@ fn report_limit(events: &UnboundedSender<Event>, kind: &str) -> RunOutcome {
         code: None,
         timed_out: false,
         limit_hit: true,
+        canary_stop: false,
+    }
+}
+
+/// Report a frontend-requested stop (ADR 0027) and build the matching
+/// outcome. No `LimitHit` event: the triggering `canary_read` already fired
+/// and is the record.
+fn report_canary_stop(events: &UnboundedSender<Event>) -> RunOutcome {
+    emit(
+        events,
+        Event::Exited {
+            code: None,
+            timed_out: false,
+        },
+    );
+    RunOutcome {
+        code: None,
+        timed_out: false,
+        limit_hit: false,
+        canary_stop: true,
     }
 }
 
@@ -556,6 +628,7 @@ fn report_timeout(events: &UnboundedSender<Event>) -> RunOutcome {
         code: None,
         timed_out: true,
         limit_hit: false,
+        canary_stop: false,
     }
 }
 

@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 
 use agentbox_core::policy::validate_project_root;
 use agentbox_core::runner::RunOutcome;
+use agentbox_core::RunControl;
 use agentbox_core::{CoreError, Event, EventEnvelope};
 
 use crate::display::strip_escapes;
@@ -296,11 +297,15 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
     }
 
     type RunTask = JoinHandle<Result<RunOutcome, CoreError>>;
+    let control = RunControl::new();
+    let mut run_control = control.clone();
+    let mut canary_stop = prepared.policy.canary_stop;
     let mut outcome: Option<RunTask> = Some(tokio::spawn(async move {
         agentbox_core::run(
             &prepared.policy,
             &prepared.command,
             tx,
+            &control,
             &prepared.plan,
             Some(&prepared.snapshot),
         )
@@ -356,11 +361,15 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                                     app.runs.push(
                                         "restarted: allow_dotenv=true for one Run".to_string(),
                                     );
+                                    let control = RunControl::new();
+                                    run_control = control.clone();
+                                    canary_stop = next.policy.canary_stop;
                                     outcome = Some(tokio::spawn(async move {
                                         agentbox_core::run(
                                             &next.policy,
                                             &next.command,
                                             next_tx,
+                                            &control,
                                             &next.plan,
                                             Some(&next.snapshot),
                                         )
@@ -403,6 +412,9 @@ pub async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
                     app.violations.push(kind.clone());
                     if let Err(err) = violations::append(&kind, &project) {
                         eprintln!("agentbox: {err}");
+                    }
+                    if canary_stop {
+                        run_control.stop();
                     }
                 }
                 Some(Event::Denied { path, kind, policy_change }) => {

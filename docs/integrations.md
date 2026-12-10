@@ -43,7 +43,7 @@ else; agentbox's own messages go to stderr. Every object is an envelope with
 | `stderr` | `text` | One line of the child's stderr |
 | `limit_hit` | `kind` | A limit or budget was hit (`timeout`, `CPU limit`, `memory limit`, `file size limit`, ...) |
 | `denied` | `path`, `kind`, `policy_change` | The filtered view denied a path; `policy_change` names the Policy key a one-Run approval would loosen |
-| `canary_read` | `path` | A honeypot canary was read through the filtered view; alert-only (the Run continues, no contents logged; [ADR 0026](adr/0026-honeypot-canary-alerts.md)) |
+| `canary_read` | `path` | A honeypot canary was read through the filtered view; alert-only by default (the Run continues, no contents logged; with `--canary-stop` the Run is terminated and exits 123; [ADR 0026](adr/0026-honeypot-canary-alerts.md), [ADR 0027](adr/0027-canary-stop-semantics.md)) |
 | `exited` | `code`, `timed_out` | The Run ended; `code` is null when a signal or the harness ended it |
 
 Version 1 is additive-only. A host must reject an envelope whose `version` it

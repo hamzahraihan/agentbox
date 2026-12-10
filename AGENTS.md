@@ -50,7 +50,10 @@ Two frontends share one core:
   `canary_read` event once per path with no contents logged
   (`crates/agentbox-cli/tests/canary.rs`). Reads are served and the Run
   continues (alert-only,
-  [ADR 0026](docs/adr/0026-honeypot-canary-alerts.md)); runs without the
+  [ADR 0026](docs/adr/0026-honeypot-canary-alerts.md)) unless
+  `--canary-stop` is set, in which case the first canary read terminates
+  the Run with exit 123 and no second `limit_hit` event
+  ([ADR 0027](docs/adr/0027-canary-stop-semantics.md)); runs without the
   filtered view (overlay, `--allow-dotenv`) print a not-enforced notice, and
   `--no-canaries` is an explicit, logged opt-out.
 - Runaway processes: fork bombs, infinite loops, memory or disk exhaustion
@@ -238,8 +241,8 @@ agentbox learn --project <dir>
 - `--json` emits one JSON event per line with a `version` field. Treat the
   schema as a public API.
 - Exit codes: the child's own code is passed through, `124` timeout, `123`
-  resource limit or budget hit, `125` sandbox setup or policy error. See the
-  README for the current mapping.
+  resource limit or budget hit or canary stop (`--canary-stop`), `125`
+  sandbox setup or policy error. See the README for the current mapping.
 - `undo` exit codes: `0` success, `2` no snapshot matched, `125` refused project
   root or invalid snapshot metadata, `1` I/O or restore failure.
 - `daemon` prints one run id on stdout after the supervisor is ready; the

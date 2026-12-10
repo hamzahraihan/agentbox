@@ -154,6 +154,8 @@ pub struct Policy {
     pub canaries: bool,
     /// Normalized project-relative paths monitored as canaries.
     pub canary_paths: Vec<PathBuf>,
+    /// Whether a canary read terminates the Run (ADR 0027).
+    pub canary_stop: bool,
     /// Canonicalized system paths added read-only by presets or stacks.
     pub read_paths: Vec<PathBuf>,
     /// Effective proxy allowlist from presets, stacks and config.
@@ -312,6 +314,7 @@ impl Policy {
             seccomp: settings.seccomp,
             canaries: settings.canaries,
             canary_paths,
+            canary_stop: settings.canary_stop,
             read_paths,
             hosts: settings.hosts.clone(),
             memory_limit: settings.memory_limit,

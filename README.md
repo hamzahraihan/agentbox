@@ -425,7 +425,7 @@ stderr, so a Run can be piped like any other command.
 | Command | Codes | Meaning |
 |---|---|---|
 | `run`, `tui`, the child of `daemon` | 0-122 | the child's own exit code, passed through unchanged |
-| | 123 | a resource limit or budget was hit |
+| | 123 | a resource limit or budget was hit, or the Run was stopped for a canary read (`--canary-stop`) |
 | | 124 | the wall-clock timeout elapsed |
 | | 125 | setup or Policy error: missing `bwrap`, refused project root, unmountable view, required layer unavailable |
 | `doctor` | 0, 125 | bubblewrap usable, bubblewrap missing |

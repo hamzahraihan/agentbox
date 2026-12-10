@@ -41,6 +41,9 @@ pub struct RunFlags {
     /// Disable honeypot canary read reporting in the filtered view.
     #[arg(long)]
     pub no_canaries: bool,
+    /// Terminate the Run on the first honeypot canary read (ADR 0027).
+    #[arg(long)]
+    pub canary_stop: bool,
     #[arg(long)]
     pub overlay: bool,
     #[arg(long, value_name = "BYTES")]
@@ -154,6 +157,7 @@ pub fn resolve_run(flags: &RunFlags, probe: PlanProbe) -> Result<ResolvedRun, St
         allow_mnt: flags.allow_mnt.then_some(true),
         seccomp: flags.no_seccomp.then_some(false),
         canaries: flags.no_canaries.then_some(false),
+        canary_stop: flags.canary_stop.then_some(true),
         memory_limit: flags.memory_limit,
         cpu_limit: flags.cpu_limit,
         process_limit: flags.process_limit,
@@ -428,7 +432,7 @@ pub fn prepare(
 }
 /// Map a Run outcome to the CLI exit code.
 pub fn exit_code(outcome: &RunOutcome) -> i32 {
-    if outcome.limit_hit {
+    if outcome.limit_hit || outcome.canary_stop {
         123
     } else if outcome.timed_out {
         124

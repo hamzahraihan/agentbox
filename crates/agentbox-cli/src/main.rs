@@ -218,12 +218,18 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         Err(err) => return fail(&err),
     };
     let project = prepared.policy.project.clone();
+    let control = agentbox_core::RunControl::new();
+    let canary_stop = prepared.policy.canary_stop;
+    let consumer_control = control.clone();
 
     let consumer = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             if let Event::CanaryRead { path } = &event {
                 if let Err(err) = violations::append(&format!("canary read: {path}"), &project) {
                     eprintln!("agentbox: {err}");
+                }
+                if canary_stop {
+                    consumer_control.stop();
                 }
             }
             if json {
@@ -274,6 +280,7 @@ async fn run(flags: RunFlags, command: Vec<String>) -> i32 {
         &prepared.policy,
         &prepared.command,
         tx.clone(),
+        &control,
         &prepared.plan,
         Some(&prepared.snapshot),
     )

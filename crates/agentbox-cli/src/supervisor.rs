@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 
-use agentbox_core::{Event, EventEnvelope};
+use agentbox_core::{Event, EventEnvelope, RunControl};
 
 use crate::data_dir::daemon_run_dir;
 use crate::run_state::RunStatus;
@@ -58,6 +58,7 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
         }
     };
     let project = resolved.policy.project.clone();
+    let canary_stop = resolved.policy.canary_stop;
     let dir = match daemon_run_dir(&project, &run_id) {
         Ok(dir) => dir,
         Err(err) => {
@@ -92,6 +93,8 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+    let control = RunControl::new();
+    let writer_control = control.clone();
     let writer_dir = dir.clone();
     let writer_project = project.clone();
     let mut writer = tokio::spawn(async move {
@@ -107,6 +110,9 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
                     violations::append(&format!("canary read: {path}"), &writer_project)
                 {
                     eprintln!("agentbox: {err}");
+                }
+                if canary_stop {
+                    writer_control.stop();
                 }
             }
             journal::append_line(&mut file, &EventEnvelope::new(event))?;
@@ -129,11 +135,13 @@ pub async fn run(run_id: String, flags: RunFlags, command: Vec<String>) -> i32 {
 
     let run_tx = tx.clone();
     drop(tx);
+    let run_control = control.clone();
     let mut run_task = tokio::spawn(async move {
         agentbox_core::run(
             &prepared.policy,
             &prepared.command,
             run_tx,
+            &run_control,
             &prepared.plan,
             Some(&prepared.snapshot),
         )

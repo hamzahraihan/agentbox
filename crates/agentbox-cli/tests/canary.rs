@@ -316,3 +316,117 @@ fn overlay_runs_announce_canaries_as_not_enforced() {
         "no canary events without a filtered view"
     );
 }
+
+/// ADR 0027: with `--canary-stop`, the first canary read terminates the Run:
+/// the child is killed before its post-read commands can run, the exit code
+/// is the policy-terminated 123, and no `limit_hit` event double-reports the
+/// already-emitted `canary_read`.
+#[test]
+fn canary_stop_terminates_the_run_after_the_read() {
+    let fixture = Fixture::new();
+    let survived = fixture.path("survived.txt");
+    let script = format!(
+        "cat {builtin} > /dev/null; sleep 10; echo survived > {survived}; exit 0",
+        builtin = SECRET_BUILTIN,
+        survived = sh_quote(&survived),
+    );
+
+    let started = std::time::Instant::now();
+    let output = fixture.run(&["--json", "--canary-stop"], &["sh", "-c", &script]);
+
+    assert_started(&output);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "stop mode must end the Run instead of waiting out the child's sleep"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(123),
+        "a canary-stopped Run exits with the policy-terminated code: {}",
+        stderr(&output)
+    );
+    assert!(
+        !survived.exists(),
+        "commands after the canary read must never run"
+    );
+    let events = events_from(&stdout(&output));
+    assert_eq!(canary_paths(&events), vec![SECRET_BUILTIN.to_string()]);
+    assert!(
+        !events.iter().any(|event| event["type"] == "limit_hit"),
+        "the canary_read event is the record; no limit_hit double-report: {events:?}"
+    );
+}
+
+/// ADR 0027 on the landlock-only back-end: the kill path is core-side and
+/// back-end-agnostic, so stop semantics must match the strict back-end.
+#[test]
+fn canary_stop_terminates_the_run_without_bubblewrap() {
+    let fixture = Fixture::new();
+    let survived = fixture.path("survived.txt");
+    let script = format!(
+        "cat {builtin} > /dev/null; sleep 10; echo survived > {survived}; exit 0",
+        builtin = SECRET_BUILTIN,
+        survived = sh_quote(&survived),
+    );
+
+    let output = fixture.run_backend(
+        "landlock",
+        &["--json", "--canary-stop"],
+        &["sh", "-c", &script],
+    );
+
+    assert_started(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(123),
+        "a canary-stopped Run exits 123 without bubblewrap too: {}",
+        stderr(&output)
+    );
+    assert!(
+        !survived.exists(),
+        "commands after the canary read must never run"
+    );
+    let events = events_from(&stdout(&output));
+    assert_eq!(canary_paths(&events), vec![SECRET_BUILTIN.to_string()]);
+}
+
+/// ADR 0027: `--no-canaries` wins over `--canary-stop`. With canaries off
+/// there is no event to act on, the Run continues to the child's own exit,
+/// and resolve says stop has no effect instead of silently accepting it.
+#[test]
+fn canary_stop_is_inert_when_canaries_are_disabled() {
+    let fixture = Fixture::new();
+    let survived = fixture.path("survived.txt");
+    let script = format!(
+        "cat {builtin} > /dev/null 2>&1; echo survived > {survived}; exit 7",
+        builtin = SECRET_BUILTIN,
+        survived = sh_quote(&survived),
+    );
+
+    let output = fixture.run(
+        &["--json", "--canary-stop", "--no-canaries"],
+        &["sh", "-c", &script],
+    );
+
+    assert_started(&output);
+    let err = stderr(&output);
+    assert!(
+        err.contains("honeypot canaries are disabled"),
+        "the opt-out must be printed: {err}"
+    );
+    assert!(
+        err.contains("canary stop has no effect"),
+        "the dead stop flag must be called out: {err}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "with canaries off the child's own exit code passes through: {err}"
+    );
+    assert!(
+        survived.exists(),
+        "the Run must continue when canaries are off"
+    );
+    let events = events_from(&stdout(&output));
+    assert!(canary_paths(&events).is_empty(), "no events when disabled");
+}
