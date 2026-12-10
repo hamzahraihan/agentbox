@@ -1,4 +1,7 @@
 #!/bin/sh
 set -eu
 
+branch=$(git branch --show-current 2>/dev/null || true)
+echo "pre-commit: committing from branch ${branch:-<detached HEAD>}" >&2
+
 exec ./scripts/check-fast.sh

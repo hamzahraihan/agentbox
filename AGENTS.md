@@ -129,6 +129,9 @@ Any documentation that says "secure" or "isolated" must link to this section.
 - For task worktrees and Cargo target dirs, use `/var/tmp/...`, not `/tmp/...`:
   bubblewrap mounts a private `/tmp`, which hides the `agentbox-landlock`
   helper and makes runs fail with setup error 125.
+- When another session may be active in this checkout, work in a `/var/tmp`
+  worktree off `origin/main` instead of sharing it: a second session switching
+  HEAD mid-task sends your commits to its branch (retro #3, #41 recovery).
 
 ## 5. Repository layout
 
@@ -268,6 +271,9 @@ agentbox learn --project <dir>
 - Reviewer rules for dependencies, exit codes and the policy schema: see
   `CODING_STANDARDS.md#review`.
 - One concern per commit. Small, reviewable changes.
+- Before committing, print the branch and status in the same shell call
+  (`git branch --show-current && git status --short`): a shared checkout's
+  HEAD can move under you (retro #3).
 
 ## 13. Definition of done
 
