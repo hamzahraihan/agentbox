@@ -1009,7 +1009,9 @@ the TUI preparation screen and the hard cgroup process cap; v0.3.0 adds the
 per-Run mount namespace for the filtered view, the hard cgroup memory cap, the
 Run-wide CPU budget, the seccomp denylist, the sandboxed OpenCode MCP bridge,
 a credential-free `--net proxy` hostname filter, and the watchdog parent-PID
-fix.
+fix; v0.4.0 adds `--home-dir` for a persistent caller-owned
+sandbox `HOME`, honeypot canary reporting from the filtered view with
+`--canary-stop`, and the Landlock filtered-view working-directory fix.
 
 Open work is tracked in [issues](https://github.com/hamzahraihan/agentbox/issues).
 
