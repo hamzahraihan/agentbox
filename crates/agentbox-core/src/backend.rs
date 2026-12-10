@@ -406,6 +406,9 @@ pub fn bubblewrap_argv(
         policy.project_view.as_ref().unwrap_or(&policy.project),
         &policy.project,
     );
+    for path in &policy.writable_paths {
+        push_bind(&mut args, path);
+    }
     // These mounts must follow the writable project bind so they override it.
     for (src, dest) in protected_mounts(policy) {
         args.push("--ro-bind".into());
@@ -488,6 +491,9 @@ pub fn landlock_argv(
         "--rw".into(),
         policy.sandbox_home.as_os_str().to_owned(),
     ]);
+    for path in &policy.writable_paths {
+        args.extend(vec!["--rw".into(), path.as_os_str().to_owned()]);
+    }
     if !mount_layer {
         args.extend(vec!["--rw".into(), "/tmp".into()]);
     }
@@ -539,6 +545,9 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
         policy.project_view.as_ref().unwrap_or(&policy.project),
         &policy.project,
     );
+    for path in &policy.writable_paths {
+        push("bind", path, path);
+    }
     for (src, dest) in protected_mounts(policy) {
         push("ro-bind", src, &dest);
     }

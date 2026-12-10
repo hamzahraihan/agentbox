@@ -127,6 +127,11 @@ pub struct Settings {
     /// config file cannot set it, so a project-local policy file cannot
     /// redirect the child's HOME. `None` means a fresh temporary home.
     pub sandbox_home: Option<PathBuf>,
+    /// Extra writable roots supplied with `--writable-path`. CLI-only:
+    /// the config file cannot set them, so a project-local policy file
+    /// cannot widen the writable set. Caller-owned: bound writable at
+    /// their real absolute paths and never deleted.
+    pub writable_paths: Vec<PathBuf>,
 }
 
 /// Values read from the TOML file. Unset keys keep the built-in default.
@@ -211,6 +216,8 @@ pub struct CliOverrides {
     pub stack: Option<String>,
     /// Value of `--home-dir`, when present.
     pub sandbox_home: Option<PathBuf>,
+    /// Values of `--writable-path`, when present.
+    pub writable_paths: Vec<PathBuf>,
 }
 
 /// Resolve [`Settings`] and return notices describing every default that was
@@ -338,6 +345,7 @@ pub fn resolve(
     // CLI-only by design: no config-file key feeds this, so a policy file
     // placed near a project cannot redirect the child's HOME.
     let sandbox_home = overrides.sandbox_home.clone();
+    let writable_paths = overrides.writable_paths.clone();
 
     let hosts = proxy.allow.clone();
     let mut notices = Vec::new();
@@ -378,6 +386,16 @@ pub fn resolve(
             );
         }
     }
+    if !writable_paths.is_empty() {
+        let listed = writable_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        notices.push(format!(
+            "policy opt-out: writable paths outside the project: {listed}"
+        ));
+    }
     for (name, value) in [
         ("wall timeout", timeout.map(|d| d.as_secs())),
         ("memory limit", memory_limit),
@@ -416,6 +434,7 @@ pub fn resolve(
             max_files_changed,
             max_processes_spawned,
             sandbox_home,
+            writable_paths,
         },
         notices,
     ))

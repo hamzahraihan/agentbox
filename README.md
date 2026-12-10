@@ -320,10 +320,7 @@ and pass a script when a task has several steps.
 - **The project folder is the only durable place.** The sandbox `HOME` is a
   fresh temporary directory that is deleted with the Run, and `/tmp` is a
   private tmpfs. An agent login, cache or config written inside either does not
-  survive; keep such state in the project, or supply it per Run. With
-  `--home-dir <dir>` the sandbox `HOME` instead lives in that caller-owned
-  directory — created if missing and never deleted by agentbox — so logins and
-  caches persist across Runs; it is CLI-only and cannot be set from Policy.
+survive; keep such state in the project, or supply it per Run with `--home-dir`/`--writable-path` (both caller-owned and kept; contents under `--writable-path` are not snapshotted or restored by `undo`). With `--home-dir <dir>` the sandbox `HOME` instead lives in that caller-owned directory — created if missing and never deleted by agentbox — so logins and caches persist across Runs; it is CLI-only and cannot be set from Policy.
 - **Presets add reads and hosts, never credentials or writes.** `--agent` and
   `--stack` only name paths and hostnames. Credentials come from the
   [credential proxy](#credential-proxy) or the [MCP bridge](#delegating-from-a-host-agent),
@@ -354,6 +351,7 @@ Failures that come from the host rather than the command are in
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--overlay` | off | Run against a plain copy of the project folder; the live project folder is unchanged |
 | `--home-dir <dir>` | fresh temporary home per Run | Keep the sandbox `HOME` at this directory across Runs; created if missing and never deleted by agentbox; settable on the command line only, not from Policy (also accepted by `daemon` and `tui`) |
+| `--writable-path <dir>` | none | Also bind this directory writable at its real absolute path (repeatable); created if missing, never deleted, and not snapshotted. `/`, `/home`, `/root`, the home directory and its ancestors are refused. CLI-only: the config file cannot set it; the opt-out is logged |
 | `--agent <name>` | none | Apply a built-in agent preset; see [Presets and stack templates](#presets-and-stack-templates) |
 | `--stack <name>` | none | Apply a built-in stack template; see [Presets and stack templates](#presets-and-stack-templates) |
 | `--net <off\|on\|install\|proxy>` | `off` | Network namespace is isolated by default; `on` gives full host access; `install` allows only fixed package-registry hosts through an enforcing proxy; `proxy` applies a configurable hostname allow/denylist and injects credentials through the sole-route proxy |

@@ -122,7 +122,7 @@ pub enum NetworkMode {
 /// Execution policy: where to run, what network mode, and how long to wait.
 #[derive(Debug)]
 pub struct Policy {
-    /// Canonicalized project directory, the only writable root in the sandbox.
+    /// Canonicalized project directory, the primary writable root in the sandbox.
     pub project: PathBuf,
     /// Whether network access is permitted.
     pub network: NetworkMode,
@@ -163,6 +163,11 @@ pub struct Policy {
     pub canary_stop: bool,
     /// Canonicalized system paths added read-only by presets or stacks.
     pub read_paths: Vec<PathBuf>,
+    /// Caller-supplied extra writable roots (`--writable-path`), bound
+    /// writable at their real absolute paths. Created if missing by
+    /// [`Policy::new`] and never deleted: caller-owned state, like a
+    /// supplied `--home-dir`.
+    pub writable_paths: Vec<PathBuf>,
     /// Effective proxy allowlist from presets, stacks and config.
     pub hosts: Vec<String>,
     /// Maximum virtual memory in bytes (RLIMIT_AS).
@@ -235,6 +240,31 @@ pub fn validate_project_root(project: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Refuse writable roots that are too broad to bind writable.
+///
+/// A writable bind exposes the whole subtree, so the same roots refused as
+/// project directories in [`validate_project_root`] are refused here: `/`,
+/// `/home`, `/root`, the user's home directory, and ancestors of home. The
+/// check runs on the canonical path, so spellings like `/.` or a symlink to
+/// `/` cannot slip past a literal-string check.
+fn refuse_writable_root(path: &Path) -> Result<(), CoreError> {
+    if path == Path::new("/") || path == Path::new("/home") || path == Path::new("/root") {
+        return Err(CoreError::ProjectRootRefused(format!(
+            "refusing to bind {} writable: too broad a root",
+            path.display()
+        )));
+    }
+    if let Some(home) = user_home() {
+        if path == home || home.starts_with(path) {
+            return Err(CoreError::ProjectRootRefused(format!(
+                "refusing to bind {} writable: it is the user home directory or an ancestor of it",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Policy {
     /// Build a policy for *project*, canonicalizing the path and computing the
     /// sandbox home: the caller-supplied `--home-dir` when set, otherwise a
@@ -272,6 +302,29 @@ impl Policy {
             })?;
             if !read_paths.contains(&canonical) {
                 read_paths.push(canonical);
+            }
+        }
+
+        let mut writable_paths = Vec::new();
+        for candidate in &settings.writable_paths {
+            std::fs::create_dir_all(candidate).map_err(|err| {
+                CoreError::ProjectRootRefused(format!(
+                    "cannot create writable path {}: {err}",
+                    candidate.display()
+                ))
+            })?;
+            let canonical = candidate.canonicalize().map_err(|err| {
+                CoreError::ProjectRootRefused(format!(
+                    "cannot canonicalize writable path {}: {err}",
+                    candidate.display()
+                ))
+            })?;
+            refuse_writable_root(&canonical)?;
+            if canonical == project {
+                continue;
+            }
+            if !writable_paths.contains(&canonical) {
+                writable_paths.push(canonical);
             }
         }
 
@@ -329,6 +382,7 @@ impl Policy {
             canary_paths,
             canary_stop: settings.canary_stop,
             read_paths,
+            writable_paths,
             hosts: settings.hosts.clone(),
             memory_limit: settings.memory_limit,
             cpu_limit: settings.cpu_limit,
