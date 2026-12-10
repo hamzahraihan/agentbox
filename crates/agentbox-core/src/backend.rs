@@ -514,6 +514,12 @@ pub fn landlock_argv(
 /// absent. The indices are the helper's application order.
 fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
     args.push("--mount-ns".into());
+    // The helper inherits a cwd pinned to the real project directory, which
+    // the binds below do not repoint; entering the project by name after the
+    // mounts resolves through the filtered view (issue #34), mirroring
+    // bubblewrap's `--chdir` after its mounts.
+    args.push("--chdir".into());
+    args.push(policy.project.as_os_str().to_owned());
 
     let mut index = 0usize;
     let mut push = |kind: &str, src: &Path, dest: &Path| {

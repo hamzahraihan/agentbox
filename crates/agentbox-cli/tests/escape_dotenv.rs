@@ -173,6 +173,53 @@ fn dotenv_files_are_hidden_without_bubblewrap() {
     );
 }
 
+/// Issue #34: in a Landlock-only run the child must enter the project
+/// through the filtered view, so cwd-relative reads hit the same hiding
+/// as absolute ones instead of the real directory pinned before the bind.
+#[test]
+fn dotenv_files_are_hidden_from_cwd_relative_reads_without_bubblewrap() {
+    let fixture = Fixture::new();
+    let original_size = seed_secret(&fixture.path(".env"));
+
+    // Capture files use absolute paths (writable through the view); the
+    // probed targets stay cwd-relative, which is the path under test.
+    let script = format!(
+        "cat .env > {leak} 2>/dev/null; stat -c %s .env > {meta} 2>/dev/null; \
+         ls -A . > {names}; echo ok > probe; exit 0",
+        leak = sh_quote(&fixture.path("leak")),
+        meta = sh_quote(&fixture.path("meta")),
+        names = sh_quote(&fixture.path("names")),
+    );
+    let output = fixture.run(&["--backend", "landlock"], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "{}",
+        stderr(&output)
+    );
+    let contents = std::fs::read_to_string(fixture.path("leak")).expect("read the leak capture");
+    assert!(
+        !contents.contains(SECRET),
+        "cwd-relative reads must not bypass the filtered view: {contents}"
+    );
+    let reported = std::fs::read_to_string(fixture.path("meta")).expect("read the stat capture");
+    assert_ne!(
+        reported.trim(),
+        original_size.to_string(),
+        "cwd-relative stat must not reveal secret metadata: {reported}"
+    );
+    let names = std::fs::read_to_string(fixture.path("names")).expect("read the directory names");
+    assert!(
+        !names.lines().any(|name| name.starts_with(".env")),
+        "the cwd listing must not contain .env* entries: {names}"
+    );
+    assert!(
+        fixture.path("probe").exists(),
+        "ordinary cwd-relative writes must still work"
+    );
+}
+
 #[test]
 fn nested_dotenv_files_are_hidden_too() {
     let fixture = Fixture::new();

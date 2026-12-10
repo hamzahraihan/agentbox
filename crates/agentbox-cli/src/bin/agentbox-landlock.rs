@@ -38,6 +38,12 @@ struct Cli {
     /// Mount operation INDEX KIND SRC DEST, applied in INDEX order. Repeatable.
     #[arg(long, num_args = 4, value_names = ["INDEX", "KIND", "SRC", "DEST"])]
     mount_op: Vec<OsString>,
+    /// Directory to enter after the mount operations, before applying the
+    /// ruleset. Naming the project path only resolves through the bound
+    /// filtered view once the binds are in place; the inherited cwd inode
+    /// stays pinned to the underlying directory (issue #34).
+    #[arg(long, hide = true, value_name = "PATH")]
+    chdir: Option<PathBuf>,
     /// Path the sandboxed command may read but not write.
     #[arg(long, value_name = "PATH")]
     ro: Vec<PathBuf>,
@@ -100,8 +106,18 @@ fn run(cli: &Cli) -> i32 {
         if let Err(err) = setup_mount_namespace(&ops) {
             return fail(&format!("mount namespace setup failed: {err}"));
         }
+        if let Some(dir) = &cli.chdir {
+            if let Err(err) = std::env::set_current_dir(dir) {
+                return fail(&format!(
+                    "cannot enter {} after mount setup: {err}",
+                    dir.display()
+                ));
+            }
+        }
     } else if !cli.mount_op.is_empty() {
         return fail("--mount-op given without --mount-ns; refusing to ignore mount operations");
+    } else if cli.chdir.is_some() {
+        return fail("--chdir given without --mount-ns; refusing to ignore it");
     }
 
     if let Err(err) = drop_capabilities() {
