@@ -50,3 +50,8 @@ enforces.
   view daemon is the standing example), trace who drops the last clone:
   nothing may await channel-close before dropping the holder, or teardown
   deadlocks waiting for a sender that can never go away.
+- When a merge resolves doc conflicts by union (both sides kept), re-read the
+  joined paragraphs before pushing: a dropped hanging indent or spliced
+  sentence looks fine in `git diff` but breaks on the page, and no guardrail
+  checks markdown structure (README bullet shipped broken in PR #45's merge,
+  retro #5).

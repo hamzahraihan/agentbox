@@ -233,7 +233,8 @@ Clean up stray test processes by explicit PID (`pgrep -f … | grep -v $$`);
 `pkill -f <pattern>` also matches the invoking shell's own command line.
 Kill a PID list through xargs (`printf '%s\n' "$pids" | xargs -r kill -9`):
 zsh does not word-split unquoted `$pids`, so `kill $pids` silently signals
-nothing.
+nothing. Chain independent checks with `;` and an `echo` per result: a bare
+`&&` chain that fails prints nothing and hides which step broke (retro #5).
 
 ## 10. Code style
 

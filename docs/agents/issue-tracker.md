@@ -15,6 +15,7 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 - **Close**: post the explanation with `gh issue comment <number> --body "..."`, then `gh issue close <number>`. On an already-closed issue, `gh issue close --comment` drops the comment and still exits 0.
 - **Comment bodies**: pass `--body-file <file>`, never an inline double-quoted `--body` — backticks and `$(...)` in prose get shell-substituted and silently mangled. **Edit a PR body** with `gh api -X PATCH repos/{owner}/{repo}/pulls/<number> --input <json-file>`; `gh pr edit` can fail with a Projects-classic GraphQL error.
 - **Branch recovery**: after force-moving a branch pointer (`git branch -f`) and pushing, verify the remote tip (`gh api repos/<owner>/<repo>/branches/<branch> --jq .commit.sha`) before `gh pr create` — a stale remote fails creation with "No commits between". Merge without switching the local checkout via `gh api -X PUT repos/<owner>/<repo>/pulls/<number>/merge`.
+- **Merge commits, not squash**: land PRs with merge commits so intermediate commits (review fixes, hostile-test red/green commits) stay in main's history; a squash silently drops them (PR #45 squashed vs #42 merge commit, retro #5). If a squash is ever used intentionally, say so in the PR body.
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
@@ -22,7 +23,7 @@ File issues only into the user's own repo. Never file into `mattpocock/skills` (
 
 ## CI runs
 
-- **Watch a run to completion**: `gh run watch <run-id> --exit-status` blocks and returns the conclusive status in one call. Use it instead of repeated `gh run list` polls.
+- **Watch a run to completion**: `gh run watch <run-id> --exit-status` blocks and returns the conclusive status in one call. Use it instead of repeated `gh run list` polls. Redirect its stdout (`>/dev/null 2>&1; echo $?`) — the refresh display otherwise dumps thousands of lines into context — then confirm the conclusion with `gh api repos/<owner>/<repo>/actions/runs/<run-id> --jq .conclusion`.
 
 ## Releases
 
