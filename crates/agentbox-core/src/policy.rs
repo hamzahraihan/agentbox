@@ -4,6 +4,7 @@
 //! config file) and read by the backend and the runner. It owns the temporary
 //! home directory it creates and removes it on drop.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -436,6 +437,12 @@ fn user_home() -> Option<PathBuf> {
 }
 
 fn refuse_hard_links(project: &Path) -> Result<(), CoreError> {
+    // (st_dev, st_ino) -> (project-internal link count, st_nlink, first path).
+    // A hard link is only an escape vector when another name for the inode
+    // lives outside the project; duplicates wholly inside it (cargo
+    // hardlinks its own build artifacts within `target/`) cannot alias
+    // outside files and stay allowed (#46).
+    let mut links: HashMap<(u64, u64), (u64, u64, PathBuf)> = HashMap::new();
     let mut pending = vec![project.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let entries = std::fs::read_dir(&dir)
@@ -449,14 +456,22 @@ fn refuse_hard_links(project: &Path) -> Result<(), CoreError> {
                 continue;
             }
             if meta.is_file() && meta.nlink() > 1 {
-                return Err(CoreError::ProjectRootRefused(format!(
-                    "refusing to run: {} is a hard link, which can alias files outside the project",
-                    path.display()
-                )));
+                let recorded = links
+                    .entry((meta.dev(), meta.ino()))
+                    .or_insert_with(|| (0, meta.nlink(), path.clone()));
+                recorded.0 += 1;
             }
             if meta.is_dir() {
                 pending.push(path);
             }
+        }
+    }
+    for (internal, total, path) in links.into_values() {
+        if total > internal {
+            return Err(CoreError::ProjectRootRefused(format!(
+                "refusing to run: {} is a hard link, which can alias files outside the project",
+                path.display()
+            )));
         }
     }
     Ok(())

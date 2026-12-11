@@ -5,7 +5,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{new_visible, sh_quote, stderr, Fixture, VisibleOutsideDir, SETUP_ERROR};
+use common::{new_visible, sh_quote, stderr, stdout, Fixture, VisibleOutsideDir, SETUP_ERROR};
 
 const SECRET: &str = "AGENTBOX_PROC_SECRET=proc-secret-value";
 
@@ -89,6 +89,35 @@ fn a_hard_link_into_the_project_is_refused() {
     );
     let contents = std::fs::read_to_string(&outside).expect("read the outside file");
     assert_eq!(contents, "host\n", "the outside file must not be modified");
+}
+
+/// Cargo hardlinks its own build artifacts inside `target/` (a `deps/`
+/// copy wired to the final output name). A duplicate whose links all
+/// live inside the project cannot alias an outside file, so it must not
+/// refuse the run (#46).
+#[test]
+fn an_internal_hard_link_duplicate_is_allowed() {
+    let fixture = Fixture::new();
+    let original = fixture.path("artifact.rlib");
+    std::fs::write(&original, "artifact\n").expect("seed the original");
+    let duplicate = fixture.path("build-output/artifact.rlib");
+    std::fs::create_dir_all(duplicate.parent().expect("duplicate has a parent"))
+        .expect("create the duplicate directory");
+    std::fs::hard_link(&original, &duplicate).expect("create the internal hard link");
+
+    let output = fixture.run(&[], &["sh", "-c", "cat artifact.rlib"]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a project whose hard links are all internal must run: {}",
+        stderr(&output)
+    );
+    assert!(
+        stdout(&output).contains("artifact"),
+        "the child must read the internally linked file: {}",
+        stdout(&output)
+    );
 }
 
 #[test]
