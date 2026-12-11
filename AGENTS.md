@@ -81,6 +81,8 @@ Two frontends share one core:
   (`crates/agentbox-cli/tests/escape_fs.rs`).
 - Reading snapshot contents by a sandboxed child in v1; snapshots are
   tamper-proof but readable, and `.env*` files are never captured.
+  Directories named `target` are not captured either (build output);
+  undo spares them.
 - Data exfiltration when the user explicitly enables network access.
 - Orphaned processes from an explicitly daemonized Run. `agentbox daemon` is the
   only exception to no-orphans: a detached supervisor owns the Run until

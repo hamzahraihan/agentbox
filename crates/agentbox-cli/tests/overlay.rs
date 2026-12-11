@@ -167,3 +167,110 @@ fn overlay_run_never_captures_dotenv() {
         }
     }
 }
+
+/// Directories named `target` are build output: the overlay copies skip
+/// them, diff never lists them, and apply never copies child-created
+/// `target/` content back onto the live project (issue #48).
+#[test]
+fn overlay_excludes_target_from_copies_diff_and_apply() {
+    let fixture = Fixture::new();
+    let note = fixture.path("note.txt");
+    std::fs::write(&note, "before").expect("write the initial file");
+    std::fs::create_dir_all(fixture.path("target")).expect("create target dir");
+    std::fs::write(fixture.path("target/marker.txt"), "build-output").expect("write marker");
+
+    let note_path = note.display().to_string();
+    let script =
+        format!("printf after > '{note_path}' && mkdir -p target && printf new > target/new.txt");
+    let output = fixture.run(&["--overlay"], &["sh", "-c", &script]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the overlay run must succeed; stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&note).expect("read live note"),
+        "before",
+        "the live note.txt must stay untouched until apply"
+    );
+    assert!(
+        !fixture.path("target/new.txt").exists(),
+        "child writes under target/ must stay in the work copy"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("target/marker.txt"))
+            .expect("read live target marker"),
+        "build-output"
+    );
+
+    let (base, work) = newest_overlay_dirs(&fixture.home);
+    assert!(
+        !base.join("target").exists(),
+        "the overlay base must not copy target/"
+    );
+    assert!(
+        !work.join("target/marker.txt").exists(),
+        "the overlay work copy must not carry pre-existing target/ content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("target/new.txt"))
+            .expect("read work-copy target new.txt"),
+        "new",
+        "the child still creates target/ inside the work copy"
+    );
+
+    let diff = fixture
+        .agentbox()
+        .args(["diff", "--project"])
+        .arg(&fixture.project)
+        .output()
+        .expect("run diff");
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "diff must succeed; stdout: {} stderr: {}",
+        stdout(&diff),
+        stderr(&diff)
+    );
+    let text = stdout(&diff);
+    assert!(
+        text.lines().any(|line| line.trim_end() == "M note.txt"),
+        "diff must list the changed note.txt: {text:?}"
+    );
+    assert!(
+        !text.contains("target"),
+        "diff must not mention target/: {text:?}"
+    );
+
+    let apply = fixture
+        .agentbox()
+        .args(["apply", "--project"])
+        .arg(&fixture.project)
+        .output()
+        .expect("run apply");
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "apply must succeed; stdout: {} stderr: {}",
+        stdout(&apply),
+        stderr(&apply)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&note).expect("read applied note"),
+        "after",
+        "apply merges tracked changes onto the live project"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("target/marker.txt"))
+            .expect("read target marker after apply"),
+        "build-output",
+        "apply spares pre-existing target/ content"
+    );
+    assert!(
+        !fixture.path("target/new.txt").exists(),
+        "apply must not copy work-copy target/ output onto the live project"
+    );
+}

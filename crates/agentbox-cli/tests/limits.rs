@@ -142,6 +142,32 @@ fn a_files_changed_budget_stops_a_write_storm() {
 }
 
 #[test]
+fn files_changed_budget_ignores_writes_under_target() {
+    for backend in BACKENDS {
+        let fixture = new_visible();
+        let project = fixture.project.display().to_string();
+        let script = format!(
+            "mkdir -p {project}/target; for i in $(seq 1 40); do echo x > {project}/target/f$i; done; sleep 5"
+        );
+        let output = fixture.run_backend(
+            backend,
+            &["--max-files-changed", "5"],
+            &["sh", "-c", &script],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "writes under target/ must not trip the files-changed budget ({backend}): {}",
+            stderr(&output)
+        );
+        assert!(
+            fixture.path("target/f40").exists(),
+            "the child must complete its writes"
+        );
+    }
+}
+
+#[test]
 fn a_memory_limit_stops_a_memory_bomb() {
     let script = "python3 -c 'import time; b=[]; [ (b.append(bytearray(4*1024*1024)), time.sleep(0.1)) for _ in range(200) ]'";
     for backend in BACKENDS {

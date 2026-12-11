@@ -96,9 +96,11 @@ struct Entry {
     kind: Kind,
 }
 
-/// True for `.git` and `.env*` names, which are never restored or deleted.
+/// True for `.git`, `.env*`, and `target` names, which are never restored
+/// or deleted. `target` directories are build output and untracked
+/// (issue #48), so undo must spare them on both sides of the restore.
 fn protected(name: &OsStr) -> bool {
-    name == ".git" || name.to_string_lossy().starts_with(".env")
+    name == ".git" || name == "target" || name.to_string_lossy().starts_with(".env")
 }
 
 /// Collect snapshot entries without following any symlink.

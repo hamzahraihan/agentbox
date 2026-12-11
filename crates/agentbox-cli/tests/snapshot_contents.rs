@@ -215,3 +215,89 @@ fn snapshot_captures_and_undo_restores_all_entry_kinds() {
         & 0o777;
     assert_eq!(restored_mode, 0o755, "undo must restore mode 0755");
 }
+
+/// Build-output directories named `target` are outside snapshot tracking:
+/// never copied into the snapshot at any depth, and undo neither restores
+/// nor deletes anything under them (issue #48).
+#[test]
+fn target_directories_are_excluded_from_snapshots_and_undo_spares_them() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.path("target/sub")).expect("create target tree");
+    std::fs::write(fixture.path("target/marker.txt"), "build-output").expect("write marker");
+    std::fs::write(fixture.path("target/sub/nested.txt"), "nested").expect("write nested");
+    std::fs::create_dir_all(fixture.path("sub/target")).expect("create nested target");
+    std::fs::write(fixture.path("sub/target/deep.txt"), "deep").expect("write deep file");
+    std::fs::write(fixture.path("keep.txt"), "original").expect("write keep file");
+
+    let script = format!(
+        "printf changed > {} && printf new > {} && rm -f {}",
+        sh_quote(&fixture.path("keep.txt")),
+        sh_quote(&fixture.path("target/new.txt")),
+        sh_quote(&fixture.path("sub/target/deep.txt")),
+    );
+    let output = fixture.run(&[], &["sh", "-c", &script]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the run must succeed; stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("keep.txt")).expect("read keep.txt"),
+        "changed"
+    );
+    assert!(
+        fixture.path("target/new.txt").exists(),
+        "the child must be able to write under target/"
+    );
+
+    let runs = snapshot_run_dirs(&fixture.home);
+    assert_eq!(runs.len(), 1, "exactly one finished snapshot is expected");
+    let tree = runs[0].join("tree");
+    assert!(
+        !tree.join("target").exists(),
+        "target/ must be absent from the snapshot"
+    );
+    assert!(
+        !tree.join("sub/target").exists(),
+        "nested target/ must be absent from the snapshot"
+    );
+    assert_eq!(read_snapshot_file(&runs[0], "tree/keep.txt"), "original");
+
+    let output = fixture
+        .agentbox()
+        .args(["undo", "--project"])
+        .arg(&fixture.project)
+        .output()
+        .expect("run undo");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "undo must succeed; stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("keep.txt")).expect("read restored keep.txt"),
+        "original",
+        "undo restores tracked files"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("target/marker.txt"))
+            .expect("read target marker after undo"),
+        "build-output",
+        "undo spares pre-existing target/ content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("target/new.txt"))
+            .expect("read target new.txt after undo"),
+        "new",
+        "undo must not prune files created under target/"
+    );
+    assert!(
+        !fixture.path("sub/target/deep.txt").exists(),
+        "undo does not restore deletions under target/"
+    );
+}

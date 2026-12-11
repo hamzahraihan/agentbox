@@ -123,7 +123,8 @@ pub struct FileSnapshot {
 
 impl FileSnapshot {
     /// Record the current metadata of every regular file under *project*,
-    /// skipping `.git` and any path whose component starts with `.env`.
+    /// skipping `.git`, `target` directories, and any path whose component
+    /// starts with `.env`.
     pub fn capture(project: &Path) -> Self {
         let mut entries = HashMap::new();
         let mut pending = vec![project.to_path_buf()];
@@ -139,7 +140,14 @@ impl FileSnapshot {
                     continue;
                 }
                 match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => pending.push(path),
+                    // `target` directories are build output the snapshot
+                    // never tracks, so the files-changed budget ignores
+                    // writes under them too (issue #48).
+                    Ok(kind) if kind.is_dir() => {
+                        if name != "target" {
+                            pending.push(path);
+                        }
+                    }
                     Ok(kind) if kind.is_file() => {
                         if let Ok(meta) = entry.metadata() {
                             if let Ok(modified) = meta.modified() {
