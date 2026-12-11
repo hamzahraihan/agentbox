@@ -673,8 +673,9 @@ Limits:
 
 Every `run` captures a snapshot of the project before the child starts. The
 snapshot is a full-tree copy: untracked and ignored files are included, while
-`.git` and `.env*` entries are excluded at every depth. Symlinks are stored as
-links and never followed; empty directories and Unix modes are preserved.
+`.git`, `.env*`, and directories named `target` are excluded at every depth.
+Symlinks are stored as links and never followed; empty directories and Unix
+modes are preserved.
 
 Snapshots live at
 `$HOME/.local/share/agentbox/snapshots/<project-key>/<run-id>/`, outside the
@@ -696,7 +697,11 @@ from a snapshot. Without `--snapshot`, it picks the newest snapshot for the
 project; `--snapshot latest` does the same, and `--snapshot <run-id>` selects
 that run id. Undo restores files only. It records the pre-run git HEAD and
 warns on stderr when commits happened during the run, but never rewrites git
-history. It never restores or removes `.git` or `.env*` entries.
+history. It never restores or removes `.git`, `.env*`, or `target` entries.
+`target/` is build output: the child may still use it freely during the run,
+but snapshots, undo, and overlay diff/apply never track it, so undo and apply
+leave it exactly as found, and the files-changed budget ignores writes under
+it.
 
 A sandboxed child cannot modify or delete its own snapshots under either the
 `strict` or the `landlock` backend, including through a symlink from the
@@ -715,8 +720,9 @@ project. Each run directory holds `base/` (the pristine baseline), `work/`
 (the child's copy), and `metadata.toml`. Snapshots and undo are unchanged by
 overlay mode.
 
-The overlay copy excludes `.env*` entries, so the FUSE filtered view is not
-used for overlay runs. The WSL `/mnt` guard still applies. This is
+The overlay copy excludes `.env*` entries and directories named `target`, so
+the FUSE filtered view is not used for overlay runs; diff and apply never
+track `target/` either. The WSL `/mnt` guard still applies. This is
 process-level isolation, not a microVM; see the
 [threat model](AGENTS.md#3-threat-model) for what is and is not defended.
 

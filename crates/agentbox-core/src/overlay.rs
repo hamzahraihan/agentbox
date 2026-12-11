@@ -271,6 +271,14 @@ fn collect_with_scope(
         if text == ".envrc" && matches!(scope, Scope::Conflict) {
             continue;
         }
+        // `target` directories are build output: never fingerprinted or
+        // recursed into, in either scope (issue #48).
+        if text == "target" {
+            let meta = fs::symlink_metadata(entry.path()).map_err(CoreError::Io)?;
+            if meta.is_dir() {
+                continue;
+            }
+        }
 
         let child = rel.join(&name);
 
@@ -415,6 +423,12 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), CoreError> {
             if name.to_string_lossy().starts_with(".env") {
                 continue;
             }
+            // Directories named `target` are build output: never copied
+            // into the overlay (issue #48). The child can still create
+            // one inside the work copy.
+            if name == "target" && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
             copy_tree(&entry.path(), &dst.join(&name))?;
         }
         fs::set_permissions(dst, Permissions::from_mode(meta.permissions().mode()))
@@ -435,7 +449,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), CoreError> {
 fn forbidden_write(rel: &Path) -> bool {
     rel.components().any(|component| {
         let name = component.as_os_str().to_string_lossy();
-        name == ".git" || name.starts_with(".env")
+        name == ".git" || name == "target" || name.starts_with(".env")
     })
 }
 

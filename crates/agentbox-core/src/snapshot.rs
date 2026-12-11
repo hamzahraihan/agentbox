@@ -231,6 +231,12 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), CoreError> {
             if name == ".git" || name.to_string_lossy().starts_with(".env") {
                 continue;
             }
+            // Directories named `target` are build output: never copied
+            // into the snapshot (issue #48). A file or symlink named
+            // `target` is still copied.
+            if name == "target" && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
             copy_tree(&entry.path(), &dst.join(&name))?;
         }
     } else if kind.is_file() {
