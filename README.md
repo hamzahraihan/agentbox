@@ -581,9 +581,9 @@ private tmpfs. `.git/hooks`,
 inside the project. `.env*` entries are invisible through a FUSE passthrough
 view: open, stat and directory listing all fail for them, while ordinary reads
 and writes reach the real project folder. A Run refuses to start if the view
-cannot be mounted. Under WSL, `/mnt/*` is hidden. A project containing a hard
-link is refused, because a hard link inside the project can alias a file outside
-it and a write through the link would escape.
+cannot be mounted. Under WSL, `/mnt/*` is hidden. A project containing a hard link to a file outside
+it is refused, because a write through the link would escape. Hard links whose
+names all lie inside the project are fine.
 
 **Environment.** Empty, then `PATH`, a sandbox-local `HOME` (`--home-dir`
 overrides it), `LANG` and `TERM`.
