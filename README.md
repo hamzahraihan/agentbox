@@ -4,6 +4,10 @@ agentbox runs one command — usually an AI coding agent — inside a restricted
 environment where it can only change the project folder it was started in. There
 is no VM, no container and no private Docker daemon: the child is an ordinary
 Linux process with namespaces, [bubblewrap][bwrap] and Landlock applied to it.
+In short: a **Run** is one sandboxed execution of one command; bubblewrap
+creates the isolated namespaces, and Landlock (a Linux kernel feature)
+restricts which files the command may touch. Terms are defined in
+[GLOSSARY.md](GLOSSARY.md).
 
 It is built for solo developers working with free or lower-trust models, where an
 agent may hallucinate a path, delete something it should not touch, loop forever,
@@ -54,6 +58,13 @@ agentbox run -- git status
 If `doctor` prints `bubblewrap: ok` and a Landlock ABI of 1 or more, you are
 ready. Keep the project on the Linux filesystem: under WSL2 `~/projects/...`
 works, `/mnt/c/...` does not (see below).
+
+`--project` defaults to the current directory, so step 3 works from inside the
+project with nothing to add; pass `--project <dir>` only when your shell is
+elsewhere. The child's output goes to your stdout and agentbox's own messages
+to stderr, so a Run pipes like any normal command. Try breaking out:
+`agentbox run -- touch ../escape.txt` fails — writes succeed only inside the
+project.
 
 ## Installation
 
@@ -151,9 +162,10 @@ then watch the process inside it until it exits.
 
 ### The mental model
 
-The child sees a normal Linux filesystem, but almost all of it is read-only or
-absent. Exactly one directory is writable: the project folder, mounted at the same
-path it has on the host.
+A **Run** is one execution of one command inside the sandbox. The child sees a
+normal Linux filesystem, but almost all of it is read-only or absent. Exactly
+one directory is writable: the project folder, mounted at the same path it has
+on the host.
 
 ```mermaid
 flowchart LR
@@ -184,8 +196,10 @@ flowchart LR
 
 Everything the child writes outside `<project>` — `/tmp`, `$HOME`, the masked
 secret directories — is a private tmpfs or an empty mount, and disappears when
-the Run ends. The exception is `--home-dir` (see [Flags](#run-and-tui-flags)):
-a caller-owned directory that stays as the sandbox `HOME` across Runs.
+the Run ends. The exceptions are `--home-dir` (see [Flags](#run-and-tui-flags)):
+a caller-owned directory that stays as the sandbox `HOME` across Runs; and
+`--writable-path <dir>`, which additionally binds one caller-owned directory
+writable at its real path.
 
 ### The process stack
 
@@ -271,17 +285,17 @@ flowchart LR
 ## Usage
 
 ```sh
-agentbox run --project <dir> [--overlay] [--agent <name>] [--stack <name>] -- <command...>
+agentbox run [--project <dir>] [--overlay] [--agent <name>] [--stack <name>] -- <command...>
 agentbox diff --project <dir> [--overlay <run-id>|latest]
 agentbox apply --project <dir> [--overlay <run-id>|latest]
 agentbox doctor
 agentbox log --project <dir> [--tail] [--violations]
 agentbox undo --project <dir> [--snapshot <run-id>|latest]
-agentbox daemon --project <dir> [flags] -- <command...>
+agentbox daemon [--project <dir>] [flags] -- <command...>
 agentbox attach --project <dir> [--run <run-id>|latest]
 agentbox stop --project <dir> [--run <run-id>|latest]
 agentbox learn --project <dir>
-agentbox tui --project <dir> [flags] -- <command...>
+agentbox tui [--project <dir>] [flags] -- <command...>
 ```
 
 You rarely need to change anything: the defaults are the strict ones, and a Run
@@ -305,6 +319,18 @@ agentbox attach --project ~/app
 
 # see what the sandbox refused or capped
 agentbox log --project ~/app --violations
+
+# keep an agent's login across runs (the directory is created once, never deleted)
+agentbox run --home-dir ~/.cache/my-agent-home -- my-agent
+
+# also let the agent write one scratch directory outside the project
+agentbox run --writable-path /var/tmp/my-agent-scratch -- my-agent
+
+# stop the run the moment it reads a honeypot canary (default: alert only)
+agentbox run --canary-stop -- my-agent
+
+# undo the newest run's changes to the project
+agentbox undo --project ~/app
 ```
 
 ### Using it well
@@ -345,6 +371,8 @@ and pass a script when a task has several steps.
 | Reaching for `--net on` to "make it work" | the whole Run loses its network guarantee; name the hosts in `--net proxy` or use `--net install` |
 | Copying only the `agentbox` binary | a `strict` Run refuses with exit 125; install both binaries together |
 | Running agentbox inside another restricted sandbox | nested namespaces often fail; check `doctor` inside it first |
+| Expecting `--writable-path` contents to be snapshotted or undone | they are caller-owned: never snapshotted, never restored by `undo` |
+| Expecting a canary read to stop the Run by default | reads alert only (`canary_read` event); pass `--canary-stop` to terminate on the first read |
 
 Failures that come from the host rather than the command are in
 [Troubleshooting](#troubleshooting).
@@ -367,9 +395,11 @@ Failures that come from the host rather than the command are in
 | `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged |
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
 | `--no-seccomp` | off | Disable the seccomp denylist; dangerous syscalls such as `ptrace` stay callable, and the opt-out is logged |
-| `--memory-limit <bytes>` | 2 GiB | Hard cgroup `memory.max` for the whole Run when the host delegates a memory subtree, plus per-process RLIMIT_AS; an OOM is reported as a memory limit |
-| `--cpu-limit <seconds>` | 60 | CPU seconds for the whole Run from the cgroup `cpu.stat` when the host delegates a cpu subtree, plus a per-process RLIMIT_CPU backstop |
-| `--process-limit <count>` | 64 | Concurrent sandbox processes: a hard cgroup `pids.max` when the host delegates one, otherwise observed by the runner |
+| `--no-canaries` | off (canaries on) | Disable honeypot canary reporting in the filtered view; the opt-out is logged |
+| `--canary-stop` | off | Terminate the Run (exit 123) on the first canary read instead of only reporting it; no effect while canaries are disabled |
+| `--memory-limit <bytes>` | 2 GiB | Hard memory cap for the whole Run (see below) |
+| `--cpu-limit <seconds>` | 60 | CPU-seconds budget for the whole Run (see below) |
+| `--process-limit <count>` | 64 | Concurrent sandbox processes (see below) |
 | `--file-size-limit <bytes>` | 100 MiB | Per-file cap (RLIMIT_FSIZE) |
 | `--output-size-limit <bytes>` | 10 MiB | Total stdout and stderr cap |
 | `--max-files-changed <count>` | 100 | Soft budget for files changed during the run |
@@ -377,7 +407,7 @@ Failures that come from the host rather than the command are in
 | `--json` | off | Emit one versioned event per stdout line instead of raw child output |
 
 Any limit or budget can be set to `0` to request "unlimited"; every such
-weakening is reported on stderr. The process limit is enforced as a hard
+weakening is reported on stderr. **Process limit.** Enforced as a hard
 `pids.max` on a per-Run cgroup v2 when this process sits under a delegated
 subtree, which a systemd user session or a delegated container provides: the
 kernel refuses the fork instead of the runner noticing it later. Hosts without
@@ -386,7 +416,7 @@ the observed count and print `agentbox: not enforced: hard process limit: ...`.
 RLIMIT_NPROC is deliberately not used, because it is per user account and would
 cap unrelated runs.
 
-The memory limit is enforced twice. RLIMIT_AS caps each process's virtual
+**Memory limit.** Enforced twice. RLIMIT_AS caps each process's virtual
 memory, and the same value becomes the per-Run cgroup `memory.max` when the host
 delegates a memory subtree, so the aggregate use of every process in the Run is
 bounded. The cgroup also sets `memory.oom.group=1` so the kernel kills the whole
@@ -403,7 +433,7 @@ megabytes of RAM. Raise `--memory-limit` for those agents (a terabyte of
 address space is a normal reservation) or run them where the host delegates a
 cgroup `memory` subtree, in which case `memory.max` bounds real usage.
 
-The CPU limit has two guards. RLIMIT_CPU caps each process, and the same value
+**CPU limit.** Two guards. RLIMIT_CPU caps each process, and the same value
 is checked against the Run-wide `cpu.stat` of the per-Run cgroup when the host
 delegates the cpu controller, so a tree of processes that each stay under the
 per-process cap still stops at the total. `cpu.max` is not used: it is a
@@ -412,7 +442,7 @@ as `agentbox: limit hit: CPU limit` (exit 123); without a delegated cpu
 controller the Run keeps RLIMIT_CPU and prints
 `agentbox: not enforced: Run-wide CPU budget: ...`.
 
-The seccomp denylist is on by default. The Landlock helper installs a classic
+**Seccomp denylist.** On by default. The Landlock helper installs a classic
 BPF filter immediately before `exec`, after Landlock reports that it is fully
 enforced. The filter returns `EPERM` for a fixed set of dangerous syscalls:
 `ptrace` and cross-process memory reads, kernel-module and kexec loading,
@@ -453,7 +483,8 @@ not enforce.
 
 ### The TUI
 
-`agentbox tui --project <dir> [flags] -- <command...>` starts a Run and shows
+`agentbox tui [--project <dir>] [flags] -- <command...>` starts a Run (in the
+current directory unless `--project` names another) and shows
 live Runs, Violations and Limit hits. It accepts the same flags as `run`,
 including `--agent` and `--stack`. `q` or `Esc` quits the view.
 
@@ -490,6 +521,8 @@ best_effort = false
 allow_dotenv = false
 allow_mnt = false
 seccomp = true
+canaries = true
+# canary_paths = ["real-secret.txt"]   # real project files also monitored as canaries
 memory_limit = 2147483648
 cpu_limit = 60
 process_limit = 64
@@ -510,7 +543,10 @@ the sandboxed command cannot edit its own rules
 
 ## Isolation applied to a Run
 
-[How it works](#how-it-works) shows the shape; this is the exact list. This is
+[How it works](#how-it-works) shows the shape; this is the exact list. On a
+first read you can skim this section — the
+[mental model](#the-mental-model) above is the 30-second version; come back
+when a `not enforced:` notice surprises you. This is
 process-level isolation, not a microVM: read the
 [threat model](AGENTS.md#3-threat-model) for what is and is not defended.
 
@@ -535,7 +571,8 @@ config file; it requires bubblewrap and fails closed without it. See
 [Credential proxy](#credential-proxy).
 
 **Filesystem.** Read-only root; the canonicalized project folder is writable
-and outlives the Run (as does a `--home-dir` directory when one is given). A
+and outlives the Run (as do a `--home-dir` directory and any `--writable-path`
+directory when given). A
 sandbox-local `HOME` is writable but is a fresh temporary directory created for
 the Run and deleted afterwards — unless `--home-dir` names a caller-owned
 directory, which is created if missing and never deleted — and `/tmp` is a
@@ -798,7 +835,10 @@ must reject unknown versions.
 {"version":1,"type":"exited","code":0,"timed_out":false}
 ```
 
-Other event types: `stderr` (`text`) and `limit_hit` (`kind`, for example
+Other event types: `stderr` (`text`); `denied` (`path`, `kind`,
+`policy_change` — a hidden `.env*` access was refused); `canary_read` (`path`
+— a honeypot canary file was read; contents are never logged); and `limit_hit`
+(`kind`, for example
 `"timeout"`, `"CPU limit"`, `"file size limit"`, `"memory limit"`,
 `"output size limit"`, `"files changed budget"` or `"processes spawned budget"`).
 On timeout the final `exited` event has `code: null` and `timed_out: true`; on
@@ -867,6 +907,13 @@ The tests drive the built binary against throwaway directories with a fake
   Install-mode test serves its fake registry from a loopback listener; the
   credential-proxy test covers hostname filtering and injection through the
   same loopback route.
+- Honeypot canaries and stop mode: `tests/canary.rs` (strict and
+  Landlock-only, symlink alias to a synthetic canary, mmap reads, dedup,
+  opt-out, hidden `.env*` wins), `tests/canary_stop_pty.rs` (TUI stop
+  terminates, alert contrast) and the `--canary-stop` journal test in
+  `tests/daemon.rs`. `--home-dir` persistence: `tests/home_dir.rs`.
+  `--writable-path` persistence, broad-root refusal, Landlock-only use, the
+  logged opt-out and refusal to set it from Policy: `tests/writable_path.rs`.
 - Backend selection and host checks: `tests/layering.rs`, `tests/best_effort.rs`,
   `tests/doctor.rs`, `tests/smoke.rs` and `tests/install_net.rs`.
 - Limits and budgets: `tests/limits.rs`, `tests/hard_process_cap.rs` for the
