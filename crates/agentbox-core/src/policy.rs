@@ -268,14 +268,16 @@ fn refuse_writable_root(path: &Path) -> Result<(), CoreError> {
 
 impl Policy {
     /// Build a policy for *project*, canonicalizing the path and computing the
-    /// sandbox home: the caller-supplied `--home-dir` when set, otherwise a
-    /// fresh temporary home under the system temp directory. The directory is
-    /// not created yet: call [`Policy::activate_sandbox_home`] before handing
-    /// the policy to a backend.
+    /// sandbox home: the caller-supplied `--home-dir` when set (created if
+    /// missing and refused when it resolves to a broad root), otherwise a
+    /// fresh temporary home under the system temp directory. The temporary
+    /// directory is not created yet: call [`Policy::activate_sandbox_home`]
+    /// before handing the policy to a backend.
     ///
     /// Fails with [`CoreError::ProjectRootRefused`] when *project* cannot be
     /// canonicalized, resolves to `/`, to the user's home, to an ancestor of
-    /// that home, or to a root that contains home directories.
+    /// that home, or to a root that contains home directories, or when a
+    /// caller-supplied `--home-dir` resolves to such a broad root.
     pub fn new(project: impl AsRef<Path>, settings: &Settings) -> Result<Policy, CoreError> {
         let project = canonicalize_project(project.as_ref())?;
         validate_project_root(&project)?;
@@ -355,7 +357,25 @@ impl Policy {
         }
 
         let (sandbox_home, sandbox_home_owned) = match &settings.sandbox_home {
-            Some(path) => (path.clone(), false),
+            // `--home-dir` is bound writable, so it gets the same broad-root
+            // refusal as a writable path. Create it first so the check runs on
+            // the resolved path and a symlink to a broad root cannot slip past.
+            Some(path) => {
+                std::fs::create_dir_all(path).map_err(|err| {
+                    CoreError::ProjectRootRefused(format!(
+                        "cannot create home directory {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                let canonical = path.canonicalize().map_err(|err| {
+                    CoreError::ProjectRootRefused(format!(
+                        "cannot canonicalize home directory {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                refuse_writable_root(&canonical)?;
+                (canonical, false)
+            }
             None => (
                 std::env::temp_dir().join(format!(
                     "agentbox-home-{}-{}",

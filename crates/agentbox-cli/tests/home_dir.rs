@@ -74,6 +74,32 @@ fn home_dir_persists_across_runs() {
 }
 
 #[test]
+fn home_dir_refuses_broad_roots() {
+    let fixture = Fixture::new();
+    let (_root, home_dir) = persistent_home();
+    let link = home_dir.with_extension("link");
+    std::os::unix::fs::symlink("/", &link).expect("create a symlink to the filesystem root");
+
+    for (root, label) in [
+        ("/", "the filesystem root"),
+        ("/home", "/home"),
+        (
+            link.to_str().expect("the symlink must be UTF-8"),
+            "a symlink to the filesystem root",
+        ),
+    ] {
+        let output = fixture.run(&["--home-dir", root], &["sh", "-c", "true"]);
+        assert_eq!(
+            output.status.code(),
+            Some(SETUP_ERROR),
+            "--home-dir {label} must be refused: {} {}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn default_home_stays_ephemeral() {
     let fixture = Fixture::new();
 
