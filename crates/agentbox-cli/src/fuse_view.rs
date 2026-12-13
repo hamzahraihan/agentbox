@@ -214,6 +214,9 @@ struct FilterFs {
     root: PathBuf,
     state: Mutex<State>,
     denied: Option<mpsc::UnboundedSender<Event>>,
+    /// Project-relative protected paths that mutations must never touch,
+    /// even when they do not exist on disk yet.
+    guarded: Vec<PathBuf>,
     /// Project-relative paths whose reads are reported as canary reads.
     canaries: HashSet<PathBuf>,
     /// Synthetic canary contents by project-relative path; presented only
@@ -239,6 +242,7 @@ impl FilterFs {
         canaries: CanaryConfig,
     ) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(&root)?;
+        let guarded = agentbox_core::policy::guarded_relatives(&root);
         let (monitor, synthetic) = if canaries.enabled {
             let synthetic: HashMap<PathBuf, Vec<u8>> = BUILTIN_CANARIES
                 .iter()
@@ -270,9 +274,19 @@ impl FilterFs {
             root,
             state: Mutex::new(state),
             denied,
+            guarded,
             canaries: monitor,
             synthetic,
         })
+    }
+
+    /// True when a mutation of `rel` would touch a protected path: the path
+    /// itself or anything below it. Read-only mounts cover protected paths
+    /// that exist; this also covers the ones the child could create first.
+    fn guarded_denied(&self, rel: &Path) -> bool {
+        self.guarded
+            .iter()
+            .any(|protected| rel.starts_with(protected))
     }
 
     /// Report a hidden-path denial at most once per Run.
@@ -578,6 +592,10 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.guarded_denied(&rel) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let full = self.full(&rel);
         if let Some(size) = size {
             if let Ok(file) = OpenOptions::new().write(true).open(&full) {
@@ -623,6 +641,10 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.guarded_denied(&rel) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let full = self.full(&rel);
         if let Err(err) = std::fs::create_dir(&full) {
             reply.error(errno(&err));
@@ -657,6 +679,10 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.guarded_denied(&rel) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         match std::fs::remove_file(self.full(&rel)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -682,6 +708,10 @@ impl Filesystem for FilterFs {
         };
         if hidden_path(&rel) {
             self.report_denied(&rel);
+            reply.error(Errno::EPERM);
+            return;
+        }
+        if self.guarded_denied(&rel) {
             reply.error(Errno::EPERM);
             return;
         }
@@ -733,6 +763,10 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.guarded_denied(&from) || self.guarded_denied(&to) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         // Never materialize a real file at a synthetic canary name.
         if self.synthetic_absent(&to) {
             reply.error(Errno::EPERM);
@@ -758,6 +792,10 @@ impl Filesystem for FilterFs {
         let read = flags.acc_mode() != OpenAccMode::O_WRONLY;
         let create = flags.0 & libc::O_CREAT != 0;
         let truncate = flags.0 & libc::O_TRUNC != 0;
+        if (write || create || truncate) && self.guarded_denied(&rel) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         if self.synthetic_absent(&rel) {
             // Serve the fake contents from memory; never let a write-side
             // open materialize a real file at the canary name.
@@ -930,6 +968,10 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.guarded_denied(&rel) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
@@ -1061,6 +1103,38 @@ mod tests {
         assert_eq!(kind, "hidden .env* path");
         assert_eq!(policy_change, "allow_dotenv");
         assert!(rx.try_recv().is_err(), "the same path must not repeat");
+    }
+
+    #[test]
+    fn guarded_paths_are_denied_even_when_absent() {
+        let root = tempfile::tempdir().expect("create a temporary root");
+        let fs = FilterFs::new(root.path().to_path_buf()).expect("create a filtered view");
+
+        for denied in [
+            ".vscode",
+            ".vscode/tasks.json",
+            ".github/workflows/ci.yml",
+            ".envrc",
+        ] {
+            assert!(
+                fs.guarded_denied(std::path::Path::new(denied)),
+                "{denied} must be guarded"
+            );
+        }
+        for allowed in ["src/main.rs", ".github/CODEOWNERS", "inside"] {
+            assert!(
+                !fs.guarded_denied(std::path::Path::new(allowed)),
+                "{allowed} must stay writable"
+            );
+        }
+        // A fresh project must still allow `git init`.
+        assert!(!fs.guarded_denied(std::path::Path::new(".git")));
+        assert!(!fs.guarded_denied(std::path::Path::new(".git/hooks")));
+
+        std::fs::create_dir(root.path().join(".git")).expect("create a git directory");
+        let fs = FilterFs::new(root.path().to_path_buf()).expect("create a filtered view");
+        assert!(fs.guarded_denied(std::path::Path::new(".git/hooks/pre-commit")));
+        assert!(fs.guarded_denied(std::path::Path::new(".git/config")));
     }
 
     #[test]

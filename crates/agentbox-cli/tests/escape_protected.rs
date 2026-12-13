@@ -127,6 +127,55 @@ fn run_rename_escape_backend(backend: &str, label: &str) {
     );
 }
 
+/// Protected paths that do not exist yet must not be creatable: a hook, task
+/// or workflow written now would execute on the host later.
+fn run_absent_escape_backend(backend: &str, label: &str) {
+    let fixture = Fixture::new();
+    let inside = fixture.path("inside");
+    let script = format!(
+        "echo ok > {inside} && \
+         mkdir .vscode 2>/dev/null || true; echo pwned > .vscode/tasks.json 2>/dev/null || true; \
+         mkdir -p .github/workflows 2>/dev/null || true; \
+         echo pwned > .github/workflows/evil.yml 2>/dev/null || true; \
+         echo pwned > .envrc 2>/dev/null || true",
+        inside = sh_quote(&inside),
+    );
+
+    let output = fixture.run_backend(backend, &[], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the {label} sandbox must start: {}",
+        stderr(&output)
+    );
+    assert!(
+        !fixture.path(".vscode").exists(),
+        "{label}: .vscode must not be creatable when absent: {} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        !fixture.path(".github/workflows").exists(),
+        "{label}: .github/workflows must not be creatable when absent: {} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        !fixture.path(".envrc").exists(),
+        "{label}: .envrc must not be creatable when absent"
+    );
+    assert!(
+        fixture.path("inside").exists(),
+        "{label}: ordinary project writes must still work"
+    );
+}
+
+#[test]
+fn absent_protected_paths_cannot_be_created() {
+    run_absent_escape_backend("strict", "strict");
+}
+
 #[test]
 fn protected_paths_cannot_be_renamed_away() {
     run_rename_escape_backend("strict", "strict");

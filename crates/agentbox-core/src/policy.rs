@@ -29,6 +29,20 @@ pub fn is_protected_relative(path: &Path) -> bool {
         .any(|prefix| path.starts_with(Path::new(prefix)))
 }
 
+/// Project-relative protected paths a filtered view must refuse to create,
+/// even when they do not exist yet. `.git` entries are included only when the
+/// project already has a `.git`, so `git init` in a fresh project stays
+/// possible; a freshly created repository is the child's own and does not
+/// shadow the user's hooks or config.
+pub fn guarded_relatives(project: &Path) -> Vec<PathBuf> {
+    let git_exists = project.join(".git").exists();
+    PROTECTED_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .filter(|relative| git_exists || !relative.starts_with(".git"))
+        .collect()
+}
+
 /// Reason when a project-relative path is an execute-later file outside the
 /// protected set, or `None` for an ordinary file.
 pub fn is_suspicious_relative(path: &Path) -> Option<&'static str> {
