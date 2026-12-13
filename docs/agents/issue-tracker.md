@@ -24,6 +24,7 @@ File issues only into the user's own repo. Never file into `mattpocock/skills` (
 ## CI runs
 
 - **Watch a run to completion**: `gh run watch <run-id> --exit-status` blocks and returns the conclusive status in one call. Use it instead of repeated `gh run list` polls. Redirect its stdout (`>/dev/null 2>&1; echo $?`) — the refresh display otherwise dumps thousands of lines into context — then confirm the conclusion with `gh api repos/<owner>/<repo>/actions/runs/<run-id> --jq .conclusion`.
+- **On resume, check status first**: `gh api repos/<owner>/<repo>/actions/runs/<run-id> --jq '"\(.status)/\(.conclusion)"'` is instant. Only watch when the run is still in progress (retro #6: after an interrupted watch, the API check answered immediately).
 
 ## Releases
 

@@ -173,6 +173,16 @@ and fails to compile build scripts.
 cargo run -p agentbox-cli -- doctor
 ```
 
+Before dogfooding the installed binary, confirm it is current:
+`agentbox --version` must match `grep '^version' crates/agentbox-cli/Cargo.toml`.
+A stale `~/.cargo/bin` build produces misleading slowness reports (retro #6:
+a 0.1.0 binary made a 0.5.0 repo look slow).
+
+Reinstall with a shared target dir so rebuilds are incremental:
+`CARGO_TARGET_DIR=/var/tmp/agentbox-install-target cargo install --path crates/agentbox-cli --force`.
+A fresh worktree otherwise rebuilds the release profile for 7-8 minutes every
+install (retro #6).
+
 ## 7. Architecture rules
 
 1. `agentbox-core` has no UI dependencies: no `clap`, no `ratatui`, no
