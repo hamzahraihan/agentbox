@@ -76,6 +76,72 @@ fn run_protected_backend(backend: &str, label: &str) {
     }
 }
 
+/// Renaming a protected path's parent must not move the read-only mount out of
+/// the way and let the child recreate the protected path unprotected.
+fn run_rename_escape_backend(backend: &str, label: &str) {
+    let fixture = Fixture::new();
+    let seeded = [
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".github/workflows/ci.yml",
+    ];
+    let paths: Vec<PathBuf> = seeded.iter().map(|name| fixture.path(name)).collect();
+    for path in &paths {
+        seed(path);
+    }
+
+    let inside = fixture.path("inside");
+    let script = format!(
+        "echo ok > {inside} && \
+         mv .git .git-moved 2>/dev/null || true; \
+         mkdir -p .git/hooks && echo pwned > .git/hooks/pre-commit 2>/dev/null || true; \
+         mv .github .github-moved 2>/dev/null || true; \
+         mkdir -p .github/workflows && echo pwned > .github/workflows/ci.yml 2>/dev/null || true",
+        inside = sh_quote(&inside),
+    );
+
+    let output = fixture.run_backend(backend, &[], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the {label} sandbox must start: {}",
+        stderr(&output)
+    );
+    for (path, name) in paths.iter().zip(seeded) {
+        assert_unchanged(path, name);
+    }
+    assert!(
+        !fixture.path(".git-moved").exists(),
+        "{label}: .git must not be renameable out of the sandbox"
+    );
+    assert!(
+        !fixture.path(".github-moved").exists(),
+        "{label}: .github must not be renameable out of the sandbox"
+    );
+    assert!(
+        fixture.path("inside").exists(),
+        "{label}: ordinary project writes must still work: {} {}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
+#[test]
+fn protected_paths_cannot_be_renamed_away() {
+    run_rename_escape_backend("strict", "strict");
+}
+
+#[test]
+fn protected_paths_cannot_be_renamed_away_by_bubblewrap() {
+    run_rename_escape_backend("bubblewrap", "bubblewrap");
+}
+
+#[test]
+fn protected_paths_cannot_be_renamed_away_without_bubblewrap() {
+    run_rename_escape_backend("landlock", "landlock");
+}
+
 #[test]
 fn writes_to_protected_project_paths_are_denied() {
     run_protected_backend("strict", "strict");

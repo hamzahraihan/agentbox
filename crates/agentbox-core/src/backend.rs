@@ -410,10 +410,19 @@ pub fn bubblewrap_argv(
         push_bind(&mut args, path);
     }
     // These mounts must follow the writable project bind so they override it.
-    for (src, dest) in protected_mounts(policy) {
-        args.push("--ro-bind".into());
-        args.push(src.as_os_str().to_owned());
-        args.push(dest.as_os_str().to_owned());
+    for op in protected_mounts(policy) {
+        match op {
+            ProtectedOp::Anchor(path) => {
+                args.push("--bind".into());
+                args.push(path.as_os_str().to_owned());
+                args.push(path.as_os_str().to_owned());
+            }
+            ProtectedOp::ReadOnly(src, dest) => {
+                args.push("--ro-bind".into());
+                args.push(src.as_os_str().to_owned());
+                args.push(dest.as_os_str().to_owned());
+            }
+        }
     }
     for path in &policy.read_paths {
         args.push("--ro-bind".into());
@@ -548,8 +557,11 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
     for path in &policy.writable_paths {
         push("bind", path, path);
     }
-    for (src, dest) in protected_mounts(policy) {
-        push("ro-bind", src, &dest);
+    for op in protected_mounts(policy) {
+        match op {
+            ProtectedOp::Anchor(path) => push("bind", &path, &path),
+            ProtectedOp::ReadOnly(src, dest) => push("ro-bind", &src, &dest),
+        }
     }
     for path in &policy.read_paths {
         push("ro-bind-exec", path, path);
@@ -565,29 +577,56 @@ fn push_mount_ops(args: &mut Vec<OsString>, policy: &Policy) {
     }
 }
 
-/// Protected paths as `(source, destination)` pairs for read-only mounts.
+/// One mount that protects a persistence path inside the project.
+enum ProtectedOp {
+    /// Bind a directory onto itself so it becomes a mountpoint and cannot be
+    /// renamed away, while its contents stay writable.
+    Anchor(PathBuf),
+    /// Bind an existing protected path read-only at its destination.
+    ReadOnly(PathBuf, PathBuf),
+}
+
+/// Mounts that protect persistence paths inside the project.
 ///
 /// Normal runs bind each path onto itself. Overlay runs rebase protected paths
 /// into the work copy, so the source is the work path but the destination must
 /// be the matching path under the project root, where the work tree is mounted.
-fn protected_mounts(policy: &Policy) -> Vec<(&Path, PathBuf)> {
+///
+/// Every ancestor between the project root and a protected path is anchored
+/// first: a mountpoint cannot be renamed (`EBUSY`), so the protected leaf
+/// cannot be moved out from under its read-only mount by renaming a parent
+/// such as `.git` or `.github`.
+fn protected_mounts(policy: &Policy) -> Vec<ProtectedOp> {
     let overlay_root = if policy.view_is_fuse {
         None
     } else {
         policy.project_view.as_deref()
     };
-    policy
+    let mut ops = Vec::new();
+    let mut anchored: Vec<PathBuf> = Vec::new();
+    for path in policy
         .protected
         .iter()
         .filter(|path| policy.project_view.is_none() || !hidden_component(path))
-        .map(|path| {
-            let dest = overlay_root
-                .and_then(|root| path.strip_prefix(root).ok())
-                .map(|rel| policy.project.join(rel))
-                .unwrap_or_else(|| path.clone());
-            (path.as_path(), dest)
-        })
-        .collect()
+    {
+        let dest = overlay_root
+            .and_then(|root| path.strip_prefix(root).ok())
+            .map(|rel| policy.project.join(rel))
+            .unwrap_or_else(|| path.clone());
+        let mut ancestor = dest.parent();
+        while let Some(dir) = ancestor {
+            if dir == policy.project {
+                break;
+            }
+            if !anchored.iter().any(|seen| seen == dir) {
+                ops.push(ProtectedOp::Anchor(dir.to_path_buf()));
+                anchored.push(dir.to_path_buf());
+            }
+            ancestor = dir.parent();
+        }
+        ops.push(ProtectedOp::ReadOnly(path.clone(), dest));
+    }
+    ops
 }
 
 fn hidden_component(path: &Path) -> bool {
