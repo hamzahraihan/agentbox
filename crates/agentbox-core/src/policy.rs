@@ -43,6 +43,134 @@ pub fn guarded_relatives(project: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// True when a guarded path must be created as a directory placeholder.
+fn protected_relative_is_dir(relative: &Path) -> bool {
+    relative == Path::new(".git/hooks")
+        || relative == Path::new(".vscode")
+        || relative == Path::new(".github/workflows")
+}
+
+/// Remove guard placeholders, deepest path first so a directory placeholder
+/// empties before its ancestors are tried.
+///
+/// Only a plain directory (removed with `remove_dir`, so it vanishes just when
+/// empty) or a zero-length regular file is removed. A path the host filled
+/// during the Run, or replaced with a symlink, is left alone.
+fn remove_placeholders(paths: &[PathBuf]) {
+    let mut ordered = paths.to_vec();
+    ordered.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for path in ordered {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let _ = std::fs::remove_dir(&path);
+        } else if meta.is_file() && meta.len() == 0 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Remove guard placeholders when a later [`Policy::new`] step fails.
+///
+/// Armed while `Policy::new` still runs steps that can return early, so every
+/// `?` in between takes the placeholders with it. A successful call disarms
+/// the guard so the returned [`Policy`] owns cleanup through its own drop.
+struct PlaceholderCleanupOnError {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl Drop for PlaceholderCleanupOnError {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_placeholders(&self.paths);
+        }
+    }
+}
+
+/// Create placeholder entries for guarded project paths that do not exist yet.
+///
+/// Without the filtered project view (`--allow-dotenv`, overlay), nothing else
+/// stops the child from creating a hook, task or workflow file that would run
+/// on the host later. Creating the absent paths here lets the same
+/// mount/Landlock machinery protect them on every backend. Every path created
+/// is recorded in *created* so [`Policy::drop`] can remove it again.
+fn create_guard_placeholders(project: &Path, created: &mut Vec<PathBuf>) -> Result<(), CoreError> {
+    'relative: for relative in guarded_relatives(project) {
+        let abs = project.join(&relative);
+        if std::fs::symlink_metadata(&abs).is_ok() {
+            continue;
+        }
+
+        // Walk from the project root and refuse a symlinked ancestor: a
+        // placeholder written through one could land outside the project.
+        let mut to_create = Vec::new();
+        let mut cur = project.to_path_buf();
+        for component in relative.components() {
+            cur.push(component);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        remove_placeholders(created);
+                        return Err(CoreError::ProjectRootRefused(format!(
+                            "protected path {} has a symlink ancestor; refusing",
+                            relative.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        // Nothing can be created beneath a file (ENOTDIR), and a
+                        // `.git` file (worktree or submodule) means the real
+                        // hooks and config live in the common dir outside the
+                        // project, so there is nothing here to guard.
+                        continue 'relative;
+                    }
+                }
+                Err(_) => to_create.push(cur.clone()),
+            }
+        }
+
+        let result = if protected_relative_is_dir(&relative) {
+            std::fs::create_dir_all(&abs)
+        } else {
+            (|| {
+                if let Some(parent) = abs.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&abs)
+                    .map(|_| ())
+            })()
+        };
+        if let Err(err) = result {
+            remove_placeholders(created);
+            return Err(CoreError::ProjectRootRefused(format!(
+                "cannot create protected path {}: {err}",
+                relative.display()
+            )));
+        }
+
+        created.extend(to_create);
+
+        match abs.canonicalize() {
+            Ok(canonical) if canonical.starts_with(project) => {}
+            _ => {
+                remove_placeholders(created);
+                return Err(CoreError::ProjectRootRefused(format!(
+                    "protected path {} does not resolve inside the project; refusing",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reason when a project-relative path is an execute-later file outside the
 /// protected set, or `None` for an ordinary file.
 pub fn is_suspicious_relative(path: &Path) -> Option<&'static str> {
@@ -156,6 +284,11 @@ pub struct Policy {
     /// removed on drop. False when the caller supplied `--home-dir`, whose
     /// contents are meant to survive the Run.
     sandbox_home_owned: bool,
+    /// Placeholder paths [`Policy::new`] created for guarded project paths
+    /// that did not exist yet while `allow_dotenv` is set (so no filtered view
+    /// guards their creation). Removed on drop only while still empty or
+    /// zero-length.
+    placeholders: Vec<PathBuf>,
     /// Existing project paths that must stay read-only.
     pub protected: Vec<PathBuf>,
     /// Filtered project view mounted over the project path, when in use.
@@ -292,9 +425,26 @@ impl Policy {
     /// canonicalized, resolves to `/`, to the user's home, to an ancestor of
     /// that home, or to a root that contains home directories, or when a
     /// caller-supplied `--home-dir` resolves to such a broad root.
+    ///
+    /// With `allow_dotenv` set no filtered project view runs, so this also
+    /// creates placeholder entries for guarded project paths that do not exist
+    /// yet, adds them to [`Policy::protected`], and removes them on drop while
+    /// they are still empty.
     pub fn new(project: impl AsRef<Path>, settings: &Settings) -> Result<Policy, CoreError> {
         let project = canonicalize_project(project.as_ref())?;
         validate_project_root(&project)?;
+
+        let mut placeholders = Vec::new();
+        if settings.allow_dotenv {
+            create_guard_placeholders(&project, &mut placeholders)?;
+        }
+        // Repairs the placeholders if a later step (hard-link scan, writable
+        // path or `--home-dir` refusal) returns early; a successful policy
+        // takes over cleanup in its own drop.
+        let mut placeholder_cleanup = PlaceholderCleanupOnError {
+            paths: placeholders.clone(),
+            armed: true,
+        };
 
         let mut protected = Vec::new();
         for relative in PROTECTED_PATHS {
@@ -400,6 +550,7 @@ impl Policy {
             ),
         };
 
+        placeholder_cleanup.armed = false;
         Ok(Policy {
             project,
             network: settings.network,
@@ -408,6 +559,7 @@ impl Policy {
             sandbox_home,
             sandbox_home_active: false,
             sandbox_home_owned,
+            placeholders,
             protected,
             project_view: None,
             view_is_fuse: false,
@@ -448,6 +600,7 @@ impl Policy {
 
 impl Drop for Policy {
     fn drop(&mut self) {
+        remove_placeholders(&self.placeholders);
         if !self.sandbox_home_active || !self.sandbox_home_owned {
             return;
         }
@@ -535,7 +688,155 @@ fn nanos_since_epoch() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::wsl_detected_from;
+    use super::{wsl_detected_from, NetworkMode, Policy};
+    use crate::backend::BackendKind;
+    use crate::config::{ProxySettings, Settings};
+
+    fn settings_with_allow_dotenv() -> Settings {
+        Settings {
+            network: NetworkMode::Off,
+            proxy: ProxySettings::default(),
+            timeout: None,
+            backend: BackendKind::Strict,
+            best_effort: false,
+            allow_dotenv: true,
+            allow_mnt: false,
+            seccomp: true,
+            canaries: true,
+            canary_paths: Vec::new(),
+            canary_stop: false,
+            read_paths: Vec::new(),
+            hosts: Vec::new(),
+            memory_limit: None,
+            cpu_limit: None,
+            process_limit: None,
+            file_size_limit: None,
+            output_size_limit: None,
+            max_files_changed: None,
+            max_processes_spawned: None,
+            sandbox_home: None,
+            writable_paths: Vec::new(),
+        }
+    }
+
+    fn empty_project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().expect("create a temporary project root");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project directory");
+        let project = project.canonicalize().expect("canonicalize the project");
+        (temp, project)
+    }
+
+    #[test]
+    fn allow_dotenv_guards_absent_paths_with_removed_placeholders() {
+        let (_temp, project) = empty_project();
+        let policy = Policy::new(&project, &settings_with_allow_dotenv())
+            .expect("build a policy for a fresh project");
+
+        for relative in [".vscode", ".github/workflows"] {
+            let path = project.join(relative);
+            assert!(
+                path.is_dir(),
+                "{relative} must exist as a directory placeholder"
+            );
+            assert!(
+                policy.protected.contains(&path),
+                "{relative} must be protected"
+            );
+        }
+        let envrc = project.join(".envrc");
+        assert!(envrc.is_file(), ".envrc must exist as a file placeholder");
+        assert!(
+            policy.protected.contains(&envrc),
+            ".envrc must be protected"
+        );
+
+        drop(policy);
+
+        assert!(!project.join(".vscode").exists(), ".vscode must be removed");
+        assert!(
+            !project.join(".github").exists(),
+            "the .github ancestor created for the placeholder must be removed"
+        );
+        assert!(!envrc.exists(), ".envrc must be removed");
+    }
+
+    #[test]
+    fn allow_dotenv_keeps_placeholder_contents_filled_during_the_run() {
+        let (_temp, project) = empty_project();
+        let policy = Policy::new(&project, &settings_with_allow_dotenv())
+            .expect("build a policy for a fresh project");
+
+        let tasks = project.join(".vscode/tasks.json");
+        std::fs::write(&tasks, "{}\n").expect("fill a placeholder during the run");
+
+        drop(policy);
+
+        assert!(
+            tasks.is_file(),
+            "a placeholder the host filled must survive the drop"
+        );
+        assert!(
+            project.join(".vscode").is_dir(),
+            "a non-empty placeholder directory must survive the drop"
+        );
+        std::fs::remove_dir_all(project.join(".vscode")).expect("clean up the filled placeholder");
+    }
+
+    #[test]
+    fn allow_dotenv_skips_guards_below_a_git_file() {
+        let (_temp, project) = empty_project();
+        std::fs::write(
+            project.join(".git"),
+            "gitdir: ../common/.git/worktrees/worktree\n",
+        )
+        .expect("create a .git file like a worktree or submodule checkout");
+
+        let policy = Policy::new(&project, &settings_with_allow_dotenv())
+            .expect("a .git file must not refuse the run");
+
+        assert!(
+            !project.join(".git/hooks").exists(),
+            "no placeholder can exist beneath a .git file"
+        );
+        let vscode = project.join(".vscode");
+        assert!(vscode.is_dir(), ".vscode must still be guarded");
+        assert!(
+            policy.protected.contains(&vscode),
+            ".vscode must still be protected"
+        );
+
+        drop(policy);
+
+        assert!(!vscode.exists(), ".vscode must be removed after the run");
+        assert!(
+            project.join(".git").is_file(),
+            "the .git file must be left alone"
+        );
+    }
+
+    #[test]
+    fn allow_dotenv_removes_placeholders_when_policy_new_fails() {
+        let (_temp, project) = empty_project();
+        let mut settings = settings_with_allow_dotenv();
+        settings.writable_paths = vec![std::path::PathBuf::from("/")];
+
+        let result = Policy::new(&project, &settings);
+
+        assert!(result.is_err(), "a broad writable root must be refused");
+        assert!(
+            !project.join(".vscode").exists(),
+            ".vscode placeholder must be removed on error"
+        );
+        assert!(
+            !project.join(".github").exists(),
+            ".github placeholder must be removed on error"
+        );
+        assert!(
+            !project.join(".envrc").exists(),
+            ".envrc placeholder must be removed on error"
+        );
+    }
 
     #[test]
     fn wsl_detected_from_matches_microsoft_strings() {

@@ -176,6 +176,82 @@ fn absent_protected_paths_cannot_be_created() {
     run_absent_escape_backend("strict", "strict");
 }
 
+/// With `--allow-dotenv` no filtered view runs, so absent protected paths must
+/// still be guarded by the placeholders the policy creates for the Run.
+fn run_absent_allow_dotenv_backend(backend: &str, label: &str) {
+    let fixture = Fixture::new();
+    let script = "mkdir .vscode 2>/dev/null; \
+         { echo x > .vscode/tasks.json; } 2>/dev/null && echo CREATED_VSCODE || echo DENIED_VSCODE; \
+         mkdir -p .github/workflows 2>/dev/null; \
+         { echo x > .github/workflows/evil.yml; } 2>/dev/null && echo CREATED_GH || echo DENIED_GH; \
+         { echo x > .envrc; } 2>/dev/null && echo CREATED_ENVRC || echo DENIED_ENVRC; \
+         echo ordinary > ordinary.txt && echo WROTE_ORDINARY";
+
+    let output = fixture.run_backend(backend, &["--allow-dotenv"], &["sh", "-c", script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the {label} sandbox must start: {}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    for marker in [
+        "DENIED_VSCODE",
+        "DENIED_GH",
+        "DENIED_ENVRC",
+        "WROTE_ORDINARY",
+    ] {
+        assert!(
+            text.contains(marker),
+            "{label}: expected {marker} with --allow-dotenv: {text} {}",
+            stderr(&output)
+        );
+    }
+    for marker in ["CREATED_VSCODE", "CREATED_GH", "CREATED_ENVRC"] {
+        assert!(
+            !text.contains(marker),
+            "{label}: {marker} must not appear with --allow-dotenv: {text}"
+        );
+    }
+    assert!(
+        !fixture.path(".vscode").exists(),
+        "{label}: the .vscode placeholder must be removed after the run: {text} {}",
+        stderr(&output)
+    );
+    assert!(
+        !fixture.path(".github/workflows").exists(),
+        "{label}: the .github/workflows placeholder must be removed after the run"
+    );
+    assert!(
+        !fixture.path(".github").exists(),
+        "{label}: the .github ancestor created for the placeholder must be removed"
+    );
+    assert!(
+        !fixture.path(".envrc").exists(),
+        "{label}: the .envrc placeholder must be removed after the run"
+    );
+    assert!(
+        fixture.path("ordinary.txt").is_file(),
+        "{label}: ordinary project writes must still work"
+    );
+}
+
+#[test]
+fn absent_protected_paths_cannot_be_created_with_allow_dotenv() {
+    run_absent_allow_dotenv_backend("strict", "strict");
+}
+
+#[test]
+fn absent_protected_paths_cannot_be_created_by_bubblewrap_with_allow_dotenv() {
+    run_absent_allow_dotenv_backend("bubblewrap", "bubblewrap");
+}
+
+#[test]
+fn absent_protected_paths_cannot_be_created_without_bubblewrap_with_allow_dotenv() {
+    run_absent_allow_dotenv_backend("landlock", "landlock");
+}
+
 #[test]
 fn protected_paths_cannot_be_renamed_away() {
     run_rename_escape_backend("strict", "strict");
