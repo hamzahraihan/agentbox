@@ -33,7 +33,9 @@ Two frontends share one core:
 
 - Accidental writes or deletes outside the project folder (explicit
   exception: caller-supplied `--writable-path` roots, CLI-only,
-  canonicalized, broad roots refused, announced as a policy opt-out;
+  canonicalized, broad roots refused, announced as a policy opt-out; a
+  caller-supplied `--home-dir` is likewise refused as a broad root and is
+  caller-owned — created if missing, never deleted by agentbox;
   `crates/agentbox-cli/tests/writable_path.rs`).
 - Prompt injection: hostile text telling the agent to read secrets or send
   them out.
@@ -212,7 +214,9 @@ install (retro #6).
    `--home-dir <dir>` (CLI-only — no Policy file can set it, so a project
    Policy cannot redirect `HOME`) may point `HOME` at a caller-owned directory
    created if missing and never deleted by agentbox; the default stays a fresh
-   sandbox dir per Run.
+   sandbox dir per Run. It is refused as a broad root by the same check as
+   `--writable-path` (`/`, `/home`, `/root`, the home directory and its
+   ancestors).
 3. **Paths:** canonicalize (resolve symlinks) before adding any path to a
    policy. Refuse a project root of `/` or the user's home directory itself.
 4. **Policy file protection:** the sandboxed process must not be able to
@@ -220,8 +224,15 @@ install (retro #6).
    outside the project (for example `~/.config/agentbox/`).
 5. **Protected paths inside the project:** read-only even though the project
    is writable: `.git/hooks`, `.git/config`, `.vscode/`, `.envrc`,
-   `.github/workflows/`, and the agentbox config. `.env*` files are hidden by
-   default. Opting out must be explicit and logged.
+   `.github/workflows/`. `.env*` files are hidden by default. Opting out
+   must be explicit and logged. The agentbox policy config is not a project
+   path: it lives outside the project (§8.4) and a config path inside the
+   project is refused, so there is no project config file to guard. Under
+   `--allow-dotenv`, absent protected paths are materialized as empty
+   placeholder files/dirs in the live project and removed on drop while
+   still empty; if agentbox itself is SIGKILLed, empty placeholders may
+   remain (harmless: they are empty, guarded on the next run, and safe to
+   remove by hand).
 6. **WSL guard:** when running under WSL, hide `/mnt/*` (Windows drives) by
    default.
 7. **Cleanup:** the whole process tree dies when agentbox exits or the timeout
@@ -269,8 +280,10 @@ agentbox learn --project <dir>
 
 - The child's stdout goes to stdout. agentbox's own messages go to stderr.
 - `--home-dir <dir>` is accepted by `run`, `tui`, and `daemon` (shared
-  `RunFlags`); it is CLI-only and has no config-file key, so Policy cannot set
-  it (§8.2).
+  `RunFlags`). It is CLI-only and has no config-file key, so Policy cannot set
+  it (§8.2); a path that resolves to `/`, `/home`, `/root`, the home directory
+  or an ancestor of home is refused as a broad root with a policy error
+  (exit 125).
 - `--json` emits one JSON event per line with a `version` field. Treat the
   schema as a public API.
 - Exit codes: the child's own code is passed through, `124` timeout, `123`

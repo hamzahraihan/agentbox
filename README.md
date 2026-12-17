@@ -383,7 +383,7 @@ Failures that come from the host rather than the command are in
 |---|---|---|
 | `--project <dir>` | `.` | Project folder; canonicalized, and `/`, a home directory, or an ancestor of one is refused |
 | `--overlay` | off | Run against a plain copy of the project folder; the live project folder is unchanged |
-| `--home-dir <dir>` | fresh temporary home per Run | Keep the sandbox `HOME` at this directory across Runs; created if missing and never deleted by agentbox; settable on the command line only, not from Policy (also accepted by `daemon` and `tui`) |
+| `--home-dir <dir>` | fresh temporary home per Run | Keep the sandbox `HOME` at this directory across Runs; created if missing and never deleted by agentbox; `/`, `/home`, `/root`, the home directory and its ancestors are refused. Settable on the command line only, not from Policy (also accepted by `daemon` and `tui`) |
 | `--writable-path <dir>` | none | Also bind this directory writable at its real absolute path (repeatable); created if missing, never deleted, and not snapshotted. `/`, `/home`, `/root`, the home directory and its ancestors are refused. CLI-only: the config file cannot set it; the opt-out is logged |
 | `--agent <name>` | none | Apply a built-in agent preset; see [Presets and stack templates](#presets-and-stack-templates) |
 | `--stack <name>` | none | Apply a built-in stack template; see [Presets and stack templates](#presets-and-stack-templates) |
@@ -392,7 +392,7 @@ Failures that come from the host rather than the command are in
 | `--backend <strict\|bubblewrap\|landlock>` | `strict` | Apply both isolation layers, or select one explicitly |
 | `--best-effort` / `--no-best-effort` | off | Use the available layers and print what is not enforced; still refuses when none is available |
 | `--config <path>` | `~/.config/agentbox/config.toml` | Policy file to load; a named missing file is a setup error |
-| `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged |
+| `--allow-dotenv` | off | Show `.env*` files in the project; the opt-out is logged. Without the filtered view, absent protected paths become read-only placeholders, so `git init` cannot complete in a project that has no `.git` yet |
 | `--allow-mnt` | off | Show `/mnt/*` under WSL; the opt-out is logged |
 | `--no-seccomp` | off | Disable the seccomp denylist; dangerous syscalls such as `ptrace` stay callable, and the opt-out is logged |
 | `--no-canaries` | off (canaries on) | Disable honeypot canary reporting in the filtered view; the opt-out is logged |
