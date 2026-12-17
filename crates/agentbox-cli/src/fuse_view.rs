@@ -195,6 +195,16 @@ impl ProtectedReply for ReplyOpen {
     }
 }
 
+/// Refuse the reply with `EPERM` and return from the FUSE handler when the
+/// path is protected; otherwise rebind the untouched reply to the same name.
+macro_rules! deny_if_protected {
+    ($view:ident, $rel:expr, $reply:ident) => {
+        let Some($reply) = $view.deny_if_protected($rel, $reply) else {
+            return;
+        };
+    };
+}
+
 /// Upper bound for a `.git/config` installed through the lock-file rename.
 /// `git init` writes a handful of short keys; anything larger is not a
 /// repository config and is refused without reading it.
@@ -258,7 +268,7 @@ fn init_safe_config(text: &str) -> bool {
             let benign = value.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'.' | b'/' | b'-')
             });
-            if !value.is_empty() && !benign {
+            if value.is_empty() || !benign {
                 return false;
             }
         }
@@ -813,9 +823,7 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        let Some(reply) = self.deny_if_protected(&rel, reply) else {
-            return;
-        };
+        deny_if_protected!(self, &rel, reply);
         let full = self.full(&rel);
         if let Some(size) = size {
             if let Ok(file) = OpenOptions::new().write(true).open(&full) {
@@ -861,9 +869,7 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        let Some(reply) = self.deny_if_protected(&rel, reply) else {
-            return;
-        };
+        deny_if_protected!(self, &rel, reply);
         let full = self.full(&rel);
         if let Err(err) = std::fs::create_dir(&full) {
             reply.error(errno(&err));
@@ -898,9 +904,7 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        let Some(reply) = self.deny_if_protected(&rel, reply) else {
-            return;
-        };
+        deny_if_protected!(self, &rel, reply);
         match std::fs::remove_file(self.full(&rel)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -929,9 +933,7 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        let Some(reply) = self.deny_if_protected(&rel, reply) else {
-            return;
-        };
+        deny_if_protected!(self, &rel, reply);
         match std::fs::remove_dir(self.full(&rel)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -1000,12 +1002,8 @@ impl Filesystem for FilterFs {
             }
             return;
         }
-        let Some(reply) = self.deny_if_protected(&from, reply) else {
-            return;
-        };
-        let Some(reply) = self.deny_if_protected(&to, reply) else {
-            return;
-        };
+        deny_if_protected!(self, &from, reply);
+        deny_if_protected!(self, &to, reply);
         match std::fs::rename(self.full(&from), self.full(&to)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -1204,9 +1202,7 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        let Some(reply) = self.deny_if_protected(&rel, reply) else {
-            return;
-        };
+        deny_if_protected!(self, &rel, reply);
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
@@ -1400,6 +1396,7 @@ mod tests {
             "[core]\n\tbare = false\nthis is not a key\n",
             "[core \"worktree\"]\n\tbare = false\n",
             "[core]\n\tfilemode = \\\n\ttrue\n",
+            "[core]\n\tbare =\n",
         ] {
             assert!(
                 !init_safe_config(unsafe_config),

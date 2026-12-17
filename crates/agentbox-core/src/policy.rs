@@ -60,13 +60,6 @@ const PROTECTED_PATHS: &[ProtectedPath] = &[
     },
 ];
 
-impl ProtectedPath {
-    /// True when the path's placeholder must be a directory.
-    fn is_dir(&self) -> bool {
-        self.kind == ProtectedKind::Dir
-    }
-}
-
 /// True when a project-relative path is one of the protected paths or sits
 /// below one of them.
 pub fn is_protected_relative(path: &Path) -> bool {
@@ -113,14 +106,22 @@ fn remove_placeholders(paths: &[PathBuf]) {
     }
 }
 
+/// What [`create_protected_placeholders`] recorded: the paths it created on
+/// disk, for [`remove_placeholders`], and their canonical protected forms.
+#[derive(Default)]
+struct Placeholders {
+    created: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+}
+
 /// Create placeholder entries for protected project paths that do not exist yet.
 ///
 /// Without the filtered project view (`--allow-dotenv`, overlay), nothing else
 /// stops the child from creating a hook, task or workflow file that would run
 /// on the host later. Creating the absent paths here lets the same
 /// mount/Landlock machinery protect them on every backend. Every path created
-/// is recorded in *created* so the caller can remove it again, and its
-/// canonical path is appended to *protected*.
+/// is recorded in [`Placeholders::created`] so the caller can remove it
+/// again, and its canonical path is appended to [`Placeholders::protected`].
 ///
 /// It walks all [`PROTECTED_PATHS`] rather than [`protected_relatives`]: that
 /// set hides `.git/hooks` and `.git/config` while a project has no `.git`,
@@ -138,12 +139,11 @@ fn remove_placeholders(paths: &[PathBuf]) {
 /// to a directory inside the project; otherwise that relative path is skipped
 /// and no placeholder is written through the link.
 ///
-/// On error the caller is responsible for passing *created* to
-/// [`remove_placeholders`].
+/// On error the caller is responsible for passing the recorded created paths
+/// to [`remove_placeholders`].
 fn create_protected_placeholders(
     project: &Path,
-    created: &mut Vec<PathBuf>,
-    protected: &mut Vec<PathBuf>,
+    placeholders: &mut Placeholders,
 ) -> Result<(), CoreError> {
     'relative: for entry in PROTECTED_PATHS {
         let relative = Path::new(entry.relative);
@@ -183,9 +183,9 @@ fn create_protected_placeholders(
 
         // Record the paths before creating them so a partial failure still
         // cleans up ancestors that were made for this placeholder.
-        created.extend(to_create);
+        placeholders.created.extend(to_create);
 
-        let result = if entry.is_dir() {
+        let result = if entry.kind == ProtectedKind::Dir {
             std::fs::create_dir_all(&abs)
         } else {
             (|| {
@@ -207,7 +207,9 @@ fn create_protected_placeholders(
         }
 
         match abs.canonicalize() {
-            Ok(canonical) if canonical.starts_with(project) => protected.push(canonical),
+            Ok(canonical) if canonical.starts_with(project) => {
+                placeholders.protected.push(canonical);
+            }
             _ => {
                 return Err(CoreError::ProtectedPath(format!(
                     "protected path {} does not resolve inside the project; refusing",
@@ -672,20 +674,18 @@ impl Policy {
             self.protected_placeholders_active = true;
             return Ok(());
         }
-        let mut created = Vec::new();
-        let mut protected = Vec::new();
-        if let Err(err) = create_protected_placeholders(&self.project, &mut created, &mut protected)
-        {
-            remove_placeholders(&created);
+        let mut placeholders = Placeholders::default();
+        if let Err(err) = create_protected_placeholders(&self.project, &mut placeholders) {
+            remove_placeholders(&placeholders.created);
             return Err(err);
         }
-        self.placeholders = created;
+        self.placeholders = placeholders.created;
         let overlay_root = if self.view_is_fuse {
             None
         } else {
             self.project_view.as_deref()
         };
-        for path in protected {
+        for path in placeholders.protected {
             let path = overlay_root
                 .and_then(|root| {
                     path.strip_prefix(&self.project)
