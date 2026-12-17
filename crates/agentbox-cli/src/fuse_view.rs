@@ -155,6 +155,117 @@ fn errno(err: &std::io::Error) -> Errno {
     Errno::from_i32(err.raw_os_error().unwrap_or(libc::EIO))
 }
 
+/// Reply types the filtered view can refuse with `EPERM` when a mutation
+/// targets a protected path.
+///
+/// fuser 0.17 exposes `error` as an inherent method on each reply type rather
+/// than through a shared trait, so this local trait names the one operation
+/// the protection gate needs.
+trait ProtectedReply {
+    fn deny_protected(self);
+}
+
+impl ProtectedReply for ReplyAttr {
+    fn deny_protected(self) {
+        self.error(Errno::EPERM);
+    }
+}
+
+impl ProtectedReply for ReplyCreate {
+    fn deny_protected(self) {
+        self.error(Errno::EPERM);
+    }
+}
+
+impl ProtectedReply for ReplyEmpty {
+    fn deny_protected(self) {
+        self.error(Errno::EPERM);
+    }
+}
+
+impl ProtectedReply for ReplyEntry {
+    fn deny_protected(self) {
+        self.error(Errno::EPERM);
+    }
+}
+
+impl ProtectedReply for ReplyOpen {
+    fn deny_protected(self) {
+        self.error(Errno::EPERM);
+    }
+}
+
+/// Upper bound for a `.git/config` installed through the lock-file rename.
+/// `git init` writes a handful of short keys; anything larger is not a
+/// repository config and is refused without reading it.
+const MAX_INIT_CONFIG_BYTES: u64 = 64 * 1024;
+
+/// True when *text* is a config `git init` could have written.
+///
+/// `git init` rewrites `.git/config` several times and every write goes
+/// through `config.lock` + rename onto the config. Direct opens of the config
+/// are always denied, so this rename gate is the only way a config can enter
+/// the view. Restricting it to init-shaped sections and benign keys means
+/// `core.hooksPath`, an alias, an include or a user identity can never be
+/// installed that way, and a crafted config cannot become persistence.
+fn init_safe_config(text: &str) -> bool {
+    const CORE_KEYS: &[&str] = &[
+        "repositoryformatversion",
+        "filemode",
+        "bare",
+        "logallrefupdates",
+        "ignorecase",
+        "precomposeunicode",
+        "symlinks",
+    ];
+    const EXTENSIONS_KEYS: &[&str] = &["objectformat"];
+
+    let mut section: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.ends_with('\\') {
+            // A continuation hides part of a value from this line-based check.
+            return false;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let Some(inner) = rest.strip_suffix(']') else {
+                return false;
+            };
+            section = match inner.to_ascii_lowercase().as_str() {
+                "core" => Some("core"),
+                "extensions" => Some("extensions"),
+                // Any other section, including a quoted subsection.
+                _ => return false,
+            };
+            continue;
+        }
+        let (key, value) = match trimmed.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value.trim())),
+            None => (trimmed, None),
+        };
+        let allowed = match section {
+            Some("core") => CORE_KEYS,
+            Some("extensions") => EXTENSIONS_KEYS,
+            _ => return false,
+        };
+        if !allowed.contains(&key.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+        if let Some(value) = value {
+            let benign = value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'.' | b'/' | b'-')
+            });
+            if !value.is_empty() && !benign {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn stime(sec: i64, nsec: i64) -> SystemTime {
     UNIX_EPOCH + Duration::new(sec as u64, nsec as u32)
 }
@@ -210,13 +321,83 @@ struct State {
     reported_canary: HashSet<PathBuf>,
 }
 
+/// The interface the filtered view uses to decide whether a project-relative
+/// path is protected: a frozen list taken at mount time plus live `.git`
+/// rules. Mutations of a protected path are refused even when the path does
+/// not exist on disk yet, so a child cannot create one first.
+pub(crate) struct ProtectedGuard {
+    /// The project root the frozen list was derived from.
+    root: PathBuf,
+    /// Project-relative protected paths frozen at mount time.
+    frozen: Vec<PathBuf>,
+}
+
+impl ProtectedGuard {
+    /// Freeze the protected paths of *root*, a canonical project root.
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            frozen: agentbox_core::policy::protected_relatives(root),
+        }
+    }
+
+    /// True when a mutation of `rel` would touch a protected path: the path
+    /// itself or anything below it. Read-only mounts cover protected paths
+    /// that exist; this also covers the ones the child could create first.
+    ///
+    /// The frozen list is taken at mount time, so it misses a `.git` the child
+    /// creates later with `git init`. The `.git` rules below therefore re-check
+    /// the live filesystem: template samples and the hooks directory are
+    /// allowed, but an active hook and every direct `.git/config` mutation are
+    /// not. `git init` installs its config through `config.lock` + rename, and
+    /// only [`FilterFs::rename`] may admit an init-shaped config that way.
+    pub(crate) fn denied(&self, rel: &Path) -> bool {
+        if self
+            .frozen
+            .iter()
+            .any(|protected| rel.starts_with(protected))
+        {
+            return true;
+        }
+        let hooks = Path::new(".git/hooks");
+        if rel == hooks {
+            // A fresh `git init` must be able to create the hooks directory.
+            // A pre-existing `.git` was already denied by the frozen check.
+            return false;
+        }
+        if let Ok(child) = rel.strip_prefix(hooks) {
+            // git init installs templates such as `pre-commit.sample`; every
+            // other name (an active hook, a subdirectory, a nested path) is
+            // persistence and must be refused.
+            let direct = child.components().count() == 1;
+            let sample = child
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().ends_with(b".sample"));
+            return !(direct && sample);
+        }
+        // Every direct open, create, truncate, setattr, unlink or rename
+        // *from* the config is refused. The lock-file rename onto it is the
+        // one exception the `rename` gate handles itself.
+        rel == Path::new(".git/config")
+    }
+
+    /// True when the frozen list already covers `.git/config`, as it does for
+    /// a project whose `.git` existed at mount time. Such a project keeps the
+    /// strict pre-existing behaviour: no config install at all.
+    pub(crate) fn config_is_frozen_protected(&self) -> bool {
+        let config = Path::new(".git/config");
+        self.frozen
+            .iter()
+            .any(|protected| config.starts_with(protected))
+    }
+}
+
 struct FilterFs {
     root: PathBuf,
     state: Mutex<State>,
     denied: Option<mpsc::UnboundedSender<Event>>,
-    /// Project-relative protected paths that mutations must never touch,
-    /// even when they do not exist on disk yet.
-    guarded: Vec<PathBuf>,
+    /// Protected paths mutations must never touch.
+    guard: ProtectedGuard,
     /// Project-relative paths whose reads are reported as canary reads.
     canaries: HashSet<PathBuf>,
     /// Synthetic canary contents by project-relative path; presented only
@@ -242,7 +423,7 @@ impl FilterFs {
         canaries: CanaryConfig,
     ) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(&root)?;
-        let guarded = agentbox_core::policy::guarded_relatives(&root);
+        let guard = ProtectedGuard::new(&root);
         let (monitor, synthetic) = if canaries.enabled {
             let synthetic: HashMap<PathBuf, Vec<u8>> = BUILTIN_CANARIES
                 .iter()
@@ -274,19 +455,59 @@ impl FilterFs {
             root,
             state: Mutex::new(state),
             denied,
-            guarded,
+            guard,
             canaries: monitor,
             synthetic,
         })
     }
 
-    /// True when a mutation of `rel` would touch a protected path: the path
-    /// itself or anything below it. Read-only mounts cover protected paths
-    /// that exist; this also covers the ones the child could create first.
-    fn guarded_denied(&self, rel: &Path) -> bool {
-        self.guarded
-            .iter()
-            .any(|protected| rel.starts_with(protected))
+    /// Refuse `rel` with `EPERM` when it is protected, returning the reply
+    /// untouched when the mutation may proceed.
+    fn deny_if_protected<R: ProtectedReply>(&self, rel: &Path, reply: R) -> Option<R> {
+        if self.guard.denied(rel) {
+            reply.deny_protected();
+            None
+        } else {
+            Some(reply)
+        }
+    }
+
+    /// Install an init-shaped config through the lock-file rename that `git
+    /// init` uses (four times on git 2.43, always via `config.lock` + rename).
+    /// Direct writes are denied by [`ProtectedGuard::denied`], so this is the
+    /// only way a `.git/config` can enter the view; admitting only
+    /// [`init_safe_config`] text means `core.hooksPath`, an alias, an include
+    /// or a user identity can never be planted here.
+    fn install_init_config(&self, from: &Path) -> std::io::Result<()> {
+        let source = self.full(from);
+        let denied = || std::io::Error::from_raw_os_error(libc::EPERM);
+        let meta = std::fs::symlink_metadata(&source)?;
+        if !meta.file_type().is_file() || meta.len() > MAX_INIT_CONFIG_BYTES {
+            return Err(denied());
+        }
+        let contents = std::fs::read(&source)?;
+        if contents.len() as u64 > MAX_INIT_CONFIG_BYTES {
+            return Err(denied());
+        }
+        let Ok(text) = std::str::from_utf8(&contents) else {
+            return Err(denied());
+        };
+        if !init_safe_config(text) {
+            return Err(denied());
+        }
+        let dest = self.full(Path::new(".git/config"));
+        std::fs::rename(&source, &dest)?;
+        // Re-read the installed file: a child that raced the lock file could
+        // have swapped its contents between the check and the rename.
+        let installed = std::fs::read(&dest)?;
+        let still_safe = std::str::from_utf8(&installed)
+            .map(init_safe_config)
+            .unwrap_or(false);
+        if !still_safe {
+            let _ = std::fs::remove_file(&dest);
+            return Err(denied());
+        }
+        Ok(())
     }
 
     /// Report a hidden-path denial at most once per Run.
@@ -592,10 +813,9 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        if self.guarded_denied(&rel) {
-            reply.error(Errno::EPERM);
+        let Some(reply) = self.deny_if_protected(&rel, reply) else {
             return;
-        }
+        };
         let full = self.full(&rel);
         if let Some(size) = size {
             if let Ok(file) = OpenOptions::new().write(true).open(&full) {
@@ -641,10 +861,9 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        if self.guarded_denied(&rel) {
-            reply.error(Errno::EPERM);
+        let Some(reply) = self.deny_if_protected(&rel, reply) else {
             return;
-        }
+        };
         let full = self.full(&rel);
         if let Err(err) = std::fs::create_dir(&full) {
             reply.error(errno(&err));
@@ -679,10 +898,9 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        if self.guarded_denied(&rel) {
-            reply.error(Errno::EPERM);
+        let Some(reply) = self.deny_if_protected(&rel, reply) else {
             return;
-        }
+        };
         match std::fs::remove_file(self.full(&rel)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -711,10 +929,9 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        if self.guarded_denied(&rel) {
-            reply.error(Errno::EPERM);
+        let Some(reply) = self.deny_if_protected(&rel, reply) else {
             return;
-        }
+        };
         match std::fs::remove_dir(self.full(&rel)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
@@ -763,22 +980,39 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        if self.guarded_denied(&from) || self.guarded_denied(&to) {
-            reply.error(Errno::EPERM);
-            return;
-        }
         // Never materialize a real file at a synthetic canary name.
         if self.synthetic_absent(&to) {
             reply.error(Errno::EPERM);
             return;
         }
+        // `git init` installs `.git/config` only through `config.lock` +
+        // rename, so this is the one path allowed to create it. A project
+        // whose `.git` existed at mount keeps the strict deny, and a rename
+        // out of a protected path (including out of `.git/config`) is refused
+        // by the generic check below.
+        if to == Path::new(".git/config")
+            && !self.guard.config_is_frozen_protected()
+            && !self.guard.denied(&from)
+        {
+            match self.install_init_config(&from) {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(errno(&err)),
+            }
+            return;
+        }
+        let Some(reply) = self.deny_if_protected(&from, reply) else {
+            return;
+        };
+        let Some(reply) = self.deny_if_protected(&to, reply) else {
+            return;
+        };
         match std::fs::rename(self.full(&from), self.full(&to)) {
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(&err)),
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, mut reply: ReplyOpen) {
         let Some(rel) = self.path_for(ino.0) else {
             reply.error(Errno::ENOENT);
             return;
@@ -792,9 +1026,11 @@ impl Filesystem for FilterFs {
         let read = flags.acc_mode() != OpenAccMode::O_WRONLY;
         let create = flags.0 & libc::O_CREAT != 0;
         let truncate = flags.0 & libc::O_TRUNC != 0;
-        if (write || create || truncate) && self.guarded_denied(&rel) {
-            reply.error(Errno::EPERM);
-            return;
+        if write || create || truncate {
+            let Some(kept) = self.deny_if_protected(&rel, reply) else {
+                return;
+            };
+            reply = kept;
         }
         if self.synthetic_absent(&rel) {
             // Serve the fake contents from memory; never let a write-side
@@ -968,10 +1204,9 @@ impl Filesystem for FilterFs {
             reply.error(Errno::EPERM);
             return;
         }
-        if self.guarded_denied(&rel) {
-            reply.error(Errno::EPERM);
+        let Some(reply) = self.deny_if_protected(&rel, reply) else {
             return;
-        }
+        };
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
@@ -1106,9 +1341,9 @@ mod tests {
     }
 
     #[test]
-    fn guarded_paths_are_denied_even_when_absent() {
+    fn protected_paths_are_denied_even_when_absent() {
         let root = tempfile::tempdir().expect("create a temporary root");
-        let fs = FilterFs::new(root.path().to_path_buf()).expect("create a filtered view");
+        let guard = ProtectedGuard::new(root.path());
 
         for denied in [
             ".vscode",
@@ -1117,24 +1352,60 @@ mod tests {
             ".envrc",
         ] {
             assert!(
-                fs.guarded_denied(std::path::Path::new(denied)),
-                "{denied} must be guarded"
+                guard.denied(std::path::Path::new(denied)),
+                "{denied} must be protected"
             );
         }
         for allowed in ["src/main.rs", ".github/CODEOWNERS", "inside"] {
             assert!(
-                !fs.guarded_denied(std::path::Path::new(allowed)),
+                !guard.denied(std::path::Path::new(allowed)),
                 "{allowed} must stay writable"
             );
         }
         // A fresh project must still allow `git init`.
-        assert!(!fs.guarded_denied(std::path::Path::new(".git")));
-        assert!(!fs.guarded_denied(std::path::Path::new(".git/hooks")));
+        assert!(!guard.denied(std::path::Path::new(".git")));
+        assert!(!guard.denied(std::path::Path::new(".git/hooks")));
 
+        // The frozen list was taken when no `.git` existed. Creating one
+        // later (what `git init` does) must not open the hooks and config:
+        // the same guard must see the dynamic rules.
         std::fs::create_dir(root.path().join(".git")).expect("create a git directory");
-        let fs = FilterFs::new(root.path().to_path_buf()).expect("create a filtered view");
-        assert!(fs.guarded_denied(std::path::Path::new(".git/hooks/pre-commit")));
-        assert!(fs.guarded_denied(std::path::Path::new(".git/config")));
+        assert!(guard.denied(std::path::Path::new(".git/hooks/pre-commit")));
+        assert!(!guard.denied(std::path::Path::new(".git/hooks/pre-commit.sample")));
+        assert!(!guard.denied(std::path::Path::new(".git")));
+        assert!(!guard.denied(std::path::Path::new(".git/hooks")));
+        assert!(guard.denied(std::path::Path::new(".git/hooks/sub/x")));
+        // Every direct mutation of `.git/config` is refused, absent or not.
+        // The lock-file rename gate is the only path allowed to install an
+        // init-shaped config, so this predicate cannot leak through.
+        assert!(guard.denied(std::path::Path::new(".git/config")));
+        std::fs::write(root.path().join(".git/config"), "").expect("create a git config");
+        assert!(guard.denied(std::path::Path::new(".git/config")));
+    }
+
+    #[test]
+    fn init_safe_config_accepts_only_repository_shape() {
+        let template = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\
+                        \tbare = false\n\tlogallrefupdates = true\n";
+        assert!(init_safe_config(template));
+        assert!(init_safe_config(""));
+        assert!(init_safe_config(
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n"
+        ));
+        assert!(init_safe_config("[extensions]\n\tobjectformat = sha256\n"));
+        for unsafe_config in [
+            "[core]\n\trepositoryformatversion = 0\n\thooksPath = evilhooks\n",
+            "[core]\n\tbare = false\n[user]\n\temail = t@e.st\n",
+            "[core]\n\tbare = false\n[alias]\n\tx = evil\n",
+            "[core]\n\tbare = false\nthis is not a key\n",
+            "[core \"worktree\"]\n\tbare = false\n",
+            "[core]\n\tfilemode = \\\n\ttrue\n",
+        ] {
+            assert!(
+                !init_safe_config(unsafe_config),
+                "{unsafe_config:?} must not install as a repository config"
+            );
+        }
     }
 
     #[test]

@@ -80,9 +80,13 @@ fn home_dir_refuses_broad_roots() {
     let link = home_dir.with_extension("link");
     std::os::unix::fs::symlink("/", &link).expect("create a symlink to the filesystem root");
 
+    let user_home = fixture.home.to_str().expect("the fake HOME must be UTF-8");
+
     for (root, label) in [
         ("/", "the filesystem root"),
         ("/home", "/home"),
+        ("/root", "/root"),
+        (user_home, "the user home directory"),
         (
             link.to_str().expect("the symlink must be UTF-8"),
             "a symlink to the filesystem root",

@@ -9,6 +9,9 @@ pub enum CoreError {
     /// The requested project folder is not a valid sandbox root.
     #[error("project root refused: {0}")]
     ProjectRootRefused(String),
+    /// A protected project path placeholder could not be created or resolved.
+    #[error("protected path error: {0}")]
+    ProtectedPath(String),
     /// The isolation backend cannot be used on this host.
     #[error("backend unavailable: {0}")]
     BackendUnavailable(String),

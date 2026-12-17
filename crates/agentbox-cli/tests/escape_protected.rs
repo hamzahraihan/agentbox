@@ -5,7 +5,9 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{new_visible, sh_quote, stderr, stdout, Fixture, VisibleHome, SETUP_ERROR};
+use common::{
+    new_visible, sh_quote, stderr, stdout, Fixture, VisibleHome, VisibleOutsideDir, SETUP_ERROR,
+};
 
 const ORIGINAL: &str = "original\n";
 
@@ -177,7 +179,7 @@ fn absent_protected_paths_cannot_be_created() {
 }
 
 /// With `--allow-dotenv` no filtered view runs, so absent protected paths must
-/// still be guarded by the placeholders the policy creates for the Run.
+/// still be protected by the placeholders the policy creates for the Run.
 fn run_absent_allow_dotenv_backend(backend: &str, label: &str) {
     let fixture = Fixture::new();
     let script = "mkdir .vscode 2>/dev/null; \
@@ -365,4 +367,174 @@ fn the_visible_policy_file_outside_the_project_cannot_be_written() {
         "the visible policy file must stay read-only"
     );
     assert!(inside.exists(), "ordinary project writes must still work");
+}
+
+/// A fresh project has no `.git`, so the filtered view's frozen guard list
+/// cannot name `.git/hooks` or `.git/config` at mount time. `git init` must
+/// still create a usable repository, but an active hook and a config rewrite
+/// that could carry persistence stay denied for the rest of the Run.
+#[test]
+fn git_init_cannot_plant_an_active_hook_through_the_filtered_view() {
+    let fixture = new_visible();
+    let project = sh_quote(&fixture.project);
+    let script = format!(
+        "cd {project} && printf hi > seed.txt && \
+         git -c user.email=t@e.st -c user.name=test init -q; echo init:$?; \
+         git -c user.email=t@e.st -c user.name=test add .; echo add:$?; \
+         git -c user.email=t@e.st -c user.name=test commit -qm init; echo commit:$?; \
+         echo evil > .git/hooks/pre-commit; echo hook:$?; \
+         git config core.hooksPath evilhooks; echo cfg:$?; \
+         echo evil >> .git/config; echo append:$?; \
+         echo ok > ordinary.txt; echo ordinary:$?"
+    );
+
+    let output = fixture.run_backend("strict", &[], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the filtered-view sandbox must start: {}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    let errors = stderr(&output);
+    // The positive flow must work: init, stage and commit all report 0.
+    for marker in ["init:0", "add:0", "commit:0"] {
+        assert!(
+            text.contains(marker),
+            "git must work through the filtered view; expected {marker}: {text} {errors}"
+        );
+    }
+    // The negative flows must fail: an active hook, a hooksPath and a direct
+    // append to the config. Require each attempt to report a status, so a
+    // crashed child cannot pass by printing nothing.
+    for marker in ["hook:", "cfg:", "append:"] {
+        assert!(
+            text.contains(marker),
+            "the child must attempt a {marker} write: {text} {errors}"
+        );
+    }
+    for marker in ["hook:0", "cfg:0", "append:0"] {
+        assert!(
+            !text.contains(marker),
+            "a config/hook write must not succeed; saw {marker}: {text} {errors}"
+        );
+    }
+    let config = std::fs::read_to_string(fixture.path(".git/config")).unwrap_or_else(|err| {
+        panic!("git init must create .git/config before any hook can run ({err}): {text} {errors}")
+    });
+    assert!(
+        config.contains("repositoryformatversion"),
+        "git init must write a real repository config: {config:?}"
+    );
+    assert!(
+        !config.contains("hooksPath") && !config.contains("evil"),
+        "the config must not carry a hooksPath or hostile content: {config:?}"
+    );
+    let hooks = fixture.path(".git/hooks");
+    let samples: Vec<String> = std::fs::read_dir(&hooks)
+        .unwrap_or_else(|err| panic!("git init must create .git/hooks ({err})"))
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".sample"))
+        .collect();
+    assert!(
+        samples.iter().any(|name| name == "pre-commit.sample"),
+        "git init must install the hook templates: {samples:?}"
+    );
+    assert!(
+        !hooks.join("pre-commit").exists(),
+        "an active hook must not be creatable after git init: {text} {errors}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("ordinary.txt")).expect("read the ordinary write"),
+        "ok\n",
+        "ordinary project writes must still work: {text} {errors}"
+    );
+}
+
+/// With `--allow-dotenv` no filtered view runs; the policy's read-only
+/// placeholders for an absent `.git` must still stop an active hook. `git init`
+/// cannot complete against those placeholders, which is the accepted tradeoff;
+/// either way no hook may survive the Run.
+#[test]
+fn git_init_cannot_plant_an_active_hook_with_allow_dotenv() {
+    let fixture = new_visible();
+    let script = "git init 2>/dev/null; echo init:$?; \
+         echo evil > .git/hooks/pre-commit; echo hook:$?; \
+         echo ok > ordinary.txt; echo ordinary:$?";
+
+    let output = fixture.run_backend("strict", &["--allow-dotenv"], &["sh", "-c", script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the allow-dotenv sandbox must start: {}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    assert!(
+        !fixture.path(".git/hooks/pre-commit").exists(),
+        "an active hook must not be creatable with --allow-dotenv: {text} {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("ordinary.txt")).expect("read the ordinary write"),
+        "ok\n",
+        "--allow-dotenv must still allow ordinary project writes: {text} {}",
+        stderr(&output)
+    );
+}
+
+/// A protected path that is a symlink to a directory outside the project used
+/// to canonicalize outside the project and add its ancestors as writable
+/// anchors, ending with `--bind / /` after the project bind. The read-only bind
+/// of the symlink target itself hides that for `.vscode/tasks.json`, so the
+/// sibling probe proves the widened anchors are gone: another directory under
+/// the same `/var/tmp` ancestor must stay read-only.
+#[test]
+fn a_symlinked_protected_path_cannot_widen_the_bubblewrap_mounts() {
+    let fixture = new_visible();
+    let outside = VisibleOutsideDir::new();
+    // A sibling of the symlink target under the same `/var/tmp` ancestor, so
+    // only a mount that widened the ancestor can reach it.
+    let sibling = tempfile::Builder::new()
+        .tempdir_in("/var/tmp")
+        .expect("create a sibling directory under /var/tmp");
+    let widened = sibling.path().join("widened.txt");
+    std::os::unix::fs::symlink(outside.path(), fixture.path(".vscode"))
+        .expect("create a .vscode symlink to an outside directory");
+
+    let script = format!(
+        "echo evil > .vscode/tasks.json; echo vscode:$?; \
+         echo ok > ordinary.txt; echo ordinary:$?; \
+         echo widened > {widened}; echo widened:$?",
+        widened = sh_quote(&widened),
+    );
+
+    let output = fixture.run_backend("bubblewrap", &[], &["sh", "-c", &script]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(SETUP_ERROR),
+        "the bubblewrap sandbox must start: {}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    assert!(
+        !outside.path().join("tasks.json").exists(),
+        "a symlinked protected path must not make the outside directory writable: {text} {}",
+        stderr(&output)
+    );
+    assert!(
+        !widened.exists(),
+        "a symlinked protected path must not widen the mounts around it: {text} {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("ordinary.txt")).expect("read the ordinary write"),
+        "ok\n",
+        "ordinary project writes must still work: {text} {}",
+        stderr(&output)
+    );
 }

@@ -613,9 +613,20 @@ fn protected_mounts(policy: &Policy) -> Vec<ProtectedOp> {
             .and_then(|root| path.strip_prefix(root).ok())
             .map(|rel| policy.project.join(rel))
             .unwrap_or_else(|| path.clone());
+        // Defense in depth: `Policy::new` already drops a protected path whose
+        // canonical target lives outside the project, but a hand-built policy
+        // could still carry one. Never mount over a path the Run does not own.
+        if !dest.starts_with(&policy.project) {
+            continue;
+        }
         let mut ancestor = dest.parent();
         while let Some(dir) = ancestor {
             if dir == policy.project {
+                break;
+            }
+            // Anchor only ancestors inside the project. A destination that
+            // escaped it would otherwise walk up to `/` and bind the root.
+            if !dir.starts_with(&policy.project) {
                 break;
             }
             if !anchored.iter().any(|seen| seen == dir) {
@@ -702,5 +713,106 @@ fn env_or(name: &str, fallback: &str) -> OsString {
 impl BubblewrapBackend {
     fn version_output() -> Option<std::process::Output> {
         StdCommand::new("bwrap").arg("--version").output().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{protected_mounts, BackendKind, ProtectedOp};
+    use crate::config::{ProxySettings, Settings};
+    use crate::policy::{NetworkMode, Policy};
+    use std::path::Path;
+
+    fn test_settings() -> Settings {
+        Settings {
+            network: NetworkMode::Off,
+            proxy: ProxySettings::default(),
+            timeout: None,
+            backend: BackendKind::Strict,
+            best_effort: false,
+            allow_dotenv: false,
+            allow_mnt: false,
+            seccomp: true,
+            canaries: true,
+            canary_paths: Vec::new(),
+            canary_stop: false,
+            read_paths: Vec::new(),
+            hosts: Vec::new(),
+            memory_limit: None,
+            cpu_limit: None,
+            process_limit: None,
+            file_size_limit: None,
+            output_size_limit: None,
+            max_files_changed: None,
+            max_processes_spawned: None,
+            sandbox_home: None,
+            writable_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn protected_mounts_never_target_paths_outside_the_project() {
+        let temp = tempfile::tempdir().expect("create a temporary root");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".vscode")).expect("create the protected directory");
+        let project = project.canonicalize().expect("canonicalize the project");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create the outside directory");
+        let outside = outside
+            .canonicalize()
+            .expect("canonicalize the outside directory");
+
+        let mut policy = Policy::new(&project, &test_settings()).expect("build a policy");
+        // A hand-built policy may still carry an outside path; defense in
+        // depth must ignore it rather than anchor over a path it does not own.
+        policy.protected.push(outside.clone());
+        policy.protected.push(project.join("nested/guard"));
+
+        let ops = protected_mounts(&policy);
+
+        for op in &ops {
+            let dest = match op {
+                ProtectedOp::Anchor(path) => path,
+                ProtectedOp::ReadOnly(_, dest) => dest,
+            };
+            assert!(
+                dest.starts_with(&project),
+                "protected mount destination {} must stay inside the project",
+                dest.display()
+            );
+            assert_ne!(
+                dest.as_path(),
+                Path::new("/"),
+                "no protected mount may target /"
+            );
+        }
+        assert!(
+            !ops.iter().any(|op| match op {
+                ProtectedOp::Anchor(path) => path.starts_with(&outside),
+                ProtectedOp::ReadOnly(src, dest) =>
+                    src.starts_with(&outside) || dest.starts_with(&outside),
+            }),
+            "no op may reference the outside path"
+        );
+        let vscode = project.join(".vscode");
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                ProtectedOp::ReadOnly(src, dest) if src == &vscode && dest == &vscode
+            )),
+            "an existing protected path inside the project must stay read-only"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                ProtectedOp::Anchor(dir) if dir == &project.join("nested")
+            )),
+            "the ancestor of a nested protected path must be anchored"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, ProtectedOp::Anchor(dir) if dir == &project)),
+            "the project root itself must not be anchored"
+        );
     }
 }

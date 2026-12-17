@@ -123,7 +123,8 @@ impl Drop for PreparedRun {
 #[derive(Debug)]
 pub struct ResolvedRun {
     /// Effective policy, with protected paths rebased for an overlay when
-    /// requested. Its sandbox home is not created until [`prepare`] runs.
+    /// requested. Its sandbox home and protected placeholders are not created
+    /// until [`prepare`] runs.
     pub policy: Policy,
     /// Backend layers that will actually be enforced.
     pub plan: RunPlan,
@@ -368,6 +369,9 @@ pub fn prepare(
     report_stage(&mut progress, PrepareStage::Home);
     policy
         .activate_sandbox_home()
+        .map_err(|err| err.to_string())?;
+    policy
+        .activate_protected_placeholders()
         .map_err(|err| err.to_string())?;
     report_stage(&mut progress, PrepareStage::Head);
     snapshot.head = git_head(&policy.project);
