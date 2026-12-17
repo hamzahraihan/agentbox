@@ -25,6 +25,9 @@ enforces.
 - Process-tree assertions through `/proc` must read every
   `/proc/<pid>/task/<tid>/children` file, not just the leader thread's. Tokio
   can spawn a child from a worker thread, so the leader's file misses it.
+- Tests drive a public or deliberately `pub(crate)` interface. A test that
+  must reach a private helper is a signal to widen the interface, not to test
+  internals.
 
 ## Style
 
