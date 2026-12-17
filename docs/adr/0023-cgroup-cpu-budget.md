@@ -3,7 +3,7 @@
 `--cpu-limit` used to be only a per-process `RLIMIT_CPU`, so a Run with several
 processes could use a multiple of the limit. This ADR records why the same value
 is now also checked against the Run's cgroup v2 CPU accounting when the host
-delegates a cpu subtree. See the [threat model](../../AGENTS.md#3-threat-model)
+delegates a cpu subtree. See the [threat model](../threat-model.md)
 and `crates/agentbox-cli/tests/hard_cpu_cap.rs`.
 
 ## Context

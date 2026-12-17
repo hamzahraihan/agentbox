@@ -1,6 +1,6 @@
 # Agentbox
 
-agentbox runs a command in a restricted environment so it can only change the project folder it was started in. This glossary defines the terms used in that design. See the [threat model](AGENTS.md#3-threat-model) for the boundary and the hostile tests in `crates/agentbox-cli/tests/` for its evidence.
+agentbox runs a command in a restricted environment so it can only change the project folder it was started in. This glossary defines the terms used in that design. See the [threat model](docs/threat-model.md) for the boundary and the hostile tests in `crates/agentbox-cli/tests/` for its evidence.
 
 ## Language
 
@@ -67,7 +67,7 @@ It filters by exact hostname (no IP literals, deny wins) and injects configured 
 CONNECT tunnels are filtered by hostname but not intercepted, so HTTPS requests get no injected credential.
 The child holds only a placeholder key and a base URL; the real key stays in the host config and proxy.
 Install mode uses a fixed, minimal registry proxy that carries no credentials.
-See the [threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+See the [threat model](docs/threat-model.md) for what is and is not defended.
 _Avoid_: secret broker, token injector
 
 **Preset**:
@@ -121,7 +121,7 @@ _Avoid_: kill, shutdown
 A read-only analysis that suggests Policy changes from observable events and bundled Preset/Stack data. It never infers silent EACCES denials and never applies a change.
 _Avoid_: auto-fix, inferred denial
 
-See the [threat model](AGENTS.md#3-threat-model) for the daemon no-orphans
+See the [threat model](docs/threat-model.md) for the daemon no-orphans
 exception. Survival is covered by `crates/agentbox-cli/tests/daemon.rs`, tree
 termination by `crates/agentbox-cli/tests/stop.rs`, read-only attach by
 `crates/agentbox-cli/tests/attach_pty.rs`, and unchanged ordinary-run cleanup by

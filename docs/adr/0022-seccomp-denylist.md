@@ -5,7 +5,7 @@ that reaches the host: `ptrace`, `bpf` and kernel-module loading act on kernel
 state rather than on paths, and a sandboxed command can call them as long as it
 has no capability check in the way. This ADR records why a classic-BPF denylist
 now runs in the Landlock helper, why it denies rather than allows, and how it is
-turned off. See the [threat model](../../AGENTS.md#3-threat-model) and
+turned off. See the [threat model](../threat-model.md) and
 `crates/agentbox-cli/tests/seccomp.rs`.
 
 ## Context

@@ -3,7 +3,7 @@
 `--memory-limit` used to be only a per-process `RLIMIT_AS`, so a Run with several
 processes could use a multiple of the limit. This ADR records why the same value
 now also becomes `memory.max` on the Run's cgroup v2 when the host delegates a
-memory subtree. See the [threat model](../../AGENTS.md#3-threat-model) and
+memory subtree. See the [threat model](../threat-model.md) and
 `crates/agentbox-cli/tests/hard_memory_cap.rs`.
 
 ## Context

@@ -4,7 +4,7 @@ Every Run with the filtered project view enabled mounts a FUSE filesystem that
 hides `.env*` entries. That mount used to live in the host mount namespace, so
 concurrent Runs could see and disturb each other's mounts. This ADR records why
 each Run now enters its own user and mount namespace first. See the
-[threat model](../../AGENTS.md#3-threat-model) and
+[threat model](../threat-model.md) and
 `crates/agentbox-cli/tests/cleanup.rs`.
 
 ## Context

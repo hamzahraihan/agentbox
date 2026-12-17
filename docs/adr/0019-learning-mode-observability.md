@@ -4,7 +4,7 @@ Learning mode suggests Policy changes from the signals agentbox can observe:
 recorded limit hits, filtered-view denials and bundled Preset/Stack data. It
 must not claim to infer silent EACCES denials from bubblewrap, Landlock or the
 proxy, because those produce no Event at all. See the
-[threat model](../../AGENTS.md#3-threat-model) and
+[threat model](../threat-model.md) and
 `crates/agentbox-cli/tests/learn.rs`.
 
 ## Decision

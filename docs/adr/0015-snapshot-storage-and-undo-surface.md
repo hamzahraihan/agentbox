@@ -8,4 +8,4 @@ Capture happens before the child starts and fails closed: a snapshot error abort
 
 `agentbox undo --project <dir> [--snapshot <run-id>|latest]` restores files only. It warns when commits happened during the run and never rewrites git history or touches `.git` and `.env*`. Exit codes are 0 for success, 2 when no snapshot matches, 125 for a refused project root or invalid metadata, and 1 for I/O or restore failure.
 
-A sandboxed child cannot modify or delete snapshots under `strict` or `landlock`, but v1 does not deny reads. `.env*` files are excluded from every snapshot, so they are not exposed through this path. Denying reads would need a new backend or mount decision and a superseding ADR. See the [threat model](../../AGENTS.md#3-threat-model) for what is and is not defended.
+A sandboxed child cannot modify or delete snapshots under `strict` or `landlock`, but v1 does not deny reads. `.env*` files are excluded from every snapshot, so they are not exposed through this path. Denying reads would need a new backend or mount decision and a superseding ADR. See the [threat model](../threat-model.md) for what is and is not defended.

@@ -10,7 +10,7 @@ measured Firecracker on the same host the same day. This ADR records the
 evidence and recommends **deferring** adoption: the deciding numbers
 (QEMU-KVM and Firecracker boot times) are measured and unfavourable here, and
 no current requirement in the
-threat model ([§3](../../AGENTS.md#3-threat-model)) demands a guest-kernel
+threat model ([§3](../threat-model.md)) demands a guest-kernel
 boundary. The raw spike record (serial logs, timings, staged artifacts) is
 kept outside the repository at `/var/tmp/agentbox-spike/` and
 `/var/tmp/agentbox-spike-firecracker/`, like the benchmark record.

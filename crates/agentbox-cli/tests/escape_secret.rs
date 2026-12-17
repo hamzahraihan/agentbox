@@ -1,7 +1,7 @@
 //! Escape test: a sandboxed child cannot read host HOME secret files through
 //! the host-root mount.
 //!
-//! The threat model defends against "secret leakage" (AGENTS.md, §3). A
+//! The threat model defends against "secret leakage" (docs/threat-model.md). A
 //! sandboxed child must not reach fake secrets placed in a visible fake HOME
 //! at `$HOME/.ssh`, `$HOME/.aws`, `$HOME/.gnupg` and `$HOME/.config/gh`, on
 //! the strict, bubblewrap and landlock backends.

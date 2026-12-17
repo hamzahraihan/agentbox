@@ -119,7 +119,7 @@ inside the Run. `--net proxy` restricts destinations but does not keep that key
 host-only; an allowed host can still receive data. Use scoped keys. The bridge
 never passes `--best-effort`, never grants writes outside the Project folder,
 and never puts credentials into the child environment. See the project
-[threat model](../../AGENTS.md#3-threat-model): this is process-level isolation,
+[threat model](../../docs/threat-model.md): this is process-level isolation,
 not a microVM.
 
 ## Testing

@@ -14,7 +14,7 @@ agent may hallucinate a path, delete something it should not touch, loop forever
 or follow instructions hidden in a file or a web page.
 
 **This is process-level isolation, not a microVM.** Read the
-[threat model](AGENTS.md#3-threat-model) before relying on it. Every guarantee
+[threat model](docs/threat-model.md) before relying on it. Every guarantee
 stated in this file is exercised by a hostile test in
 `crates/agentbox-cli/tests/`.
 
@@ -548,7 +548,7 @@ first read you can skim this section — the
 [mental model](#the-mental-model) above is the 30-second version; come back
 when a `not enforced:` notice surprises you. This is
 process-level isolation, not a microVM: read the
-[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+[threat model](docs/threat-model.md) for what is and is not defended.
 
 **Process.** A new session plus PID, IPC and UTS namespaces, and
 `--die-with-parent`. The whole tree is killed on timeout or when the Run is
@@ -626,7 +626,7 @@ requires bubblewrap and fails closed without it. The network namespace stays
 isolated: the child reaches only a loopback forwarder that relays to a
 host-side proxy, which is the only route out. Ignoring `HTTPS_PROXY` cannot
 bypass the filter. This is process-level isolation, not a microVM; see the
-[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+[threat model](docs/threat-model.md) for what is and is not defended.
 
 Config lives outside the project at `~/.config/agentbox/config.toml`, or at the
 path named by `--config`, so the child cannot edit its own rules.
@@ -708,7 +708,7 @@ A sandboxed child cannot modify or delete its own snapshots under either the
 project. Read access is not denied in v1, so a child can read snapshot
 contents. `.env*` files are never captured, so they are not exposed through
 this path. This is process-level isolation, not secrecy; see the
-[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+[threat model](docs/threat-model.md) for what is and is not defended.
 
 ## Overlay and apply
 
@@ -724,7 +724,7 @@ The overlay copy excludes `.env*` entries and directories named `target`, so
 the FUSE filtered view is not used for overlay runs; diff and apply never
 track `target/` either. The WSL `/mnt` guard still applies. This is
 process-level isolation, not a microVM; see the
-[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+[threat model](docs/threat-model.md) for what is and is not defended.
 
 `agentbox diff --project <dir> [--overlay <run-id>|latest]` prints one line per
 changed file, sorted: `M <rel>` for modified files, `A <rel>` for added files,
@@ -749,7 +749,7 @@ detached supervisor. It accepts every `run` flag. Once the supervisor is ready,
 `daemon` prints one run id on stdout and exits; the child's output goes to the
 journal, not stdout. This is the only exception to the no-orphans rule: an
 ordinary `run` still kills its whole process tree when agentbox exits or the
-timeout hits. See the [threat model](AGENTS.md#3-threat-model) for the exact
+timeout hits. See the [threat model](docs/threat-model.md) for the exact
 boundary; the surviving Run is exercised in `tests/daemon.rs` and ordinary-run
 cleanup in `tests/daemon_cli.rs`.
 
@@ -802,7 +802,7 @@ allow = ["api.example.com"] # replaces preset and stack hosts in --net proxy
 ```
 
 This is process-level isolation, not a microVM; see the
-[threat model](AGENTS.md#3-threat-model) for what is and is not defended.
+[threat model](docs/threat-model.md) for what is and is not defended.
 
 ## Delegating from a host agent
 
@@ -823,7 +823,7 @@ in the `mcp-bridge` CI job.
 Full-profile mode has a deliberate trade-off: importing the WSL auth puts the
 real provider key inside the Run. `--net proxy` still restricts destinations to
 the allowlist, but it does not keep that key host-only; use scoped keys. See the
-[threat model](AGENTS.md#3-threat-model).
+[threat model](docs/threat-model.md).
 
 The interface a host tool can rely on -- the JSON event schema, exit codes,
 platform rules and credential handling -- is documented in
@@ -888,7 +888,7 @@ emit no event, so Learning mode cannot suggest a change for them and does not
 claim to infer silent denials
 ([ADR 0009](docs/adr/0009-violation-log-scope.md),
 [ADR 0019](docs/adr/0019-learning-mode-observability.md)). See the
-[threat model](AGENTS.md#3-threat-model) for the exact boundary;
+[threat model](docs/threat-model.md) for the exact boundary;
 `crates/agentbox-cli/tests/learn.rs` covers both the suggestions and the limits.
 
 ## Verification
@@ -1051,8 +1051,8 @@ The decisions behind the code are recorded in `docs/adr/`:
 
 Other entry points:
 
-- `AGENTS.md` — the threat model, the security invariants and the rules for
-  changing the code. Start at §3.
+- `AGENTS.md` and `docs/threat-model.md` — the security invariants and the
+  rules for changing the code, plus the threat model.
 - `GLOSSARY.md` — one paragraph per term: Run, Policy, Backend, Snapshot, and so
   on.
 - `CODING_STANDARDS.md` — the testing and style rules enforced in review.

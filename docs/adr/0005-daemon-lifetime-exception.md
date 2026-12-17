@@ -5,7 +5,7 @@ reconnect later. This is the only exception to the no-orphans invariant: the
 run must be explicitly daemonized, and termination requires an explicit stop
 command. We accepted the exception because tmux-like attachment cannot coexist
 with unconditional cleanup on exit. See the
-[threat model](../../AGENTS.md#3-threat-model) and the tests named under
+[threat model](../threat-model.md) and the tests named under
 **Consequences** below.
 
 ## Decision
